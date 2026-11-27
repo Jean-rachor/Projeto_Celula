@@ -1,92 +1,184 @@
-<mujoco model="robot_arm_digital_twin">
-  <!-- Gêmeo Digital Completo (Mont3) — Servos MG90 (-90° a +90°) + Física de Contato e Bolinha.
-       Coordenadas das juntas extraídas dos eixos cilíndricos reais das malhas exportadas:
-       - J1 (Base -> Tampa, giro Z):          CAD=(-9.53, 2.36, 54.31)          -> STL pos="0.022828 0.051405 0.054312"
-       - J2 (Tampa -> Braço 1, giro X):       CAD=(2.50, 8.7746, 77.5862)       -> STL pos="0.034824 0.057804 0.077586"
-       - J3 (Braço 1 -> Braço 2, giro X):     CAD=(-9.3961, -36.9681, 123.3752) -> STL pos="0.022953 0.012061 0.123375"
-       - J4_esq (Base Garra -> Dedo Esq, Z):  CAD=(-18.3747, 44.7573, 113.5454) -> STL pos="0.013974 0.093787 0.113545"
-       - J4_dir (Base Garra -> Dedo Dir, Z):  CAD=(0.1253, 44.7573, 113.5454)   -> STL pos="0.032474 0.093787 0.113545"
+<mujoco model="celula_cnc_automatica_layout">
+  <!-- Célula CNC Automática Didática — Gêmeo Digital Funcional Completo:
+       - Esteira Esquerda (Exclusiva Modelo W22 - Carcaça de Motor Aletada)
+       - Esteira Direita  (Exclusiva Modelo W12 - Peça/Flange Escalonada)
+       - Único Leitor RFID (atende ambos os modelos W12 e W22 e carrega o setup correspondente)
+       - Centro de Usinagem CNC (usinagem da peça coletada)
+       - Estação de Visão Computacional ESP32-CAM (inspeção com pausa obrigatória para Aprovar/Reprovar)
+       - Palete (Peças Aprovadas) e Lixeira/Container de Refugo (Peças Reprovadas) lado a lado na saída
   -->
   <compiler angle="degree" meshdir="../meshes" autolimits="true"/>
   <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" cone="elliptic" impratio="10"/>
 
   <visual>
-    <headlight ambient="0.45 0.45 0.45" diffuse="0.75 0.75 0.75" specular="0.25 0.25 0.25"/>
+    <headlight ambient="0.45 0.45 0.45" diffuse="0.78 0.78 0.78" specular="0.28 0.28 0.28"/>
     <global offwidth="1280" offheight="960"/>
   </visual>
 
   <default>
     <geom contype="0" conaffinity="0" friction="1.5 0.02 0.01" solref="0.008 1" solimp="0.95 0.99 0.001"/>
-    <!-- Amortecimento e inércia calibrados para movimento suave dos servos MG90 (baixa sensibilidade) -->
     <joint damping="0.16" armature="0.003" frictionloss="0.006"/>
-    <!-- Colisores físicos da garra totalmente invisíveis (group="4" e alpha=0) -->
     <default class="finger_pad">
       <geom type="capsule" size="0.0022" group="4" contype="1" conaffinity="1" rgba="0 0 0 0" friction="2.5 0.05 0.02" condim="4"/>
     </default>
   </default>
 
   <asset>
+    <!-- Materiais do Robô -->
     <material name="azul_base"  rgba="0.04 0.34 0.70 1" specular="0.4" shininess="0.5"/>
     <material name="azul_tampa" rgba="0.02 0.42 0.80 1" specular="0.4" shininess="0.5"/>
     <material name="azul_elo1"  rgba="0.00 0.54 0.92 1" specular="0.5" shininess="0.6"/>
     <material name="azul_elo2"  rgba="0.00 0.46 0.86 1" specular="0.5" shininess="0.6"/>
     <material name="azul_garra" rgba="0.05 0.60 0.96 1" specular="0.5" shininess="0.6"/>
 
-    <mesh name="base_servo"     file="base_servo.stl"     scale="0.001 0.001 0.001"/>
-    <mesh name="tampa"          file="tampa.stl"          scale="0.001 0.001 0.001"/>
-    <mesh name="braco_1"        file="braco_1.stl"        scale="0.001 0.001 0.001"/>
-    <mesh name="braco_2"        file="braco_2.stl"        scale="0.001 0.001 0.001"/>
-    <mesh name="base_garra"     file="base_garra.stl"     scale="0.001 0.001 0.001"/>
-    <mesh name="garra_esquerda" file="garra_esquerda.stl" scale="0.001 0.001 0.001"/>
-    <mesh name="garra_direita"  file="garra_direita.stl"  scale="0.001 0.001 0.001"/>
+    <!-- Materiais dos Equipamentos do Layout da Célula CNC -->
+    <material name="grafite_plataforma" rgba="0.17 0.20 0.25 1" specular="0.25" shininess="0.3"/>
+    <material name="cnc_gabinete"       rgba="0.80 0.84 0.88 1" specular="0.45" shininess="0.5"/>
+    <material name="cnc_eixo"           rgba="0.55 0.62 0.70 1" specular="0.65" shininess="0.7"/>
+    <material name="esteira_metal"      rgba="0.28 0.33 0.39 1" specular="0.45" shininess="0.5"/>
+    <material name="rfid_azul"          rgba="0.12 0.54 0.90 1" specular="0.45" shininess="0.5"/>
+    <material name="inspecao_roxo"      rgba="0.46 0.28 0.72 1" specular="0.35" shininess="0.4"/>
+    <material name="esp32cam_preto"     rgba="0.12 0.14 0.18 1" specular="0.60" shininess="0.7"/>
+    <material name="cacamba_azul"       rgba="0.08 0.34 0.84 1" specular="0.45" shininess="0.5"/>
+    <material name="pallet_madeira"     rgba="0.72 0.50 0.26 1" specular="0.20" shininess="0.2"/>
+    <material name="w22_azul_weg"       rgba="0.10 0.48 0.86 1" specular="0.55" shininess="0.6"/>
+    <material name="w12_bronze"         rgba="0.90 0.55 0.18 1" specular="0.55" shininess="0.6"/>
+    <material name="peca_aprovada"      rgba="0.18 0.78 0.42 1" specular="0.50" shininess="0.6"/>
+    <material name="peca_reprovada"     rgba="0.92 0.22 0.22 1" specular="0.50" shininess="0.6"/>
+
+    <!-- Malhas do Robô e Base -->
+    <mesh name="base_plataforma" file="base_plataforma.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="base_servo"      file="base_servo.stl"      scale="0.001 0.001 0.001"/>
+    <mesh name="tampa"           file="tampa.stl"           scale="0.001 0.001 0.001"/>
+    <mesh name="braco_1"         file="braco_1.stl"         scale="0.001 0.001 0.001"/>
+    <mesh name="braco_2"         file="braco_2.stl"         scale="0.001 0.001 0.001"/>
+    <mesh name="base_garra"      file="base_garra.stl"      scale="0.001 0.001 0.001"/>
+    <mesh name="garra_esquerda"  file="garra_esquerda.stl"  scale="0.001 0.001 0.001"/>
+    <mesh name="garra_direita"   file="garra_direita.stl"   scale="0.001 0.001 0.001"/>
+
+    <!-- Malhas 3D dos Equipamentos e Peças Distintas (W22 Carcaça vs W12 Flange) -->
+    <mesh name="cnc_part1"        file="cnc_part1.stl"        scale="0.20 0.20 0.20"/>
+    <mesh name="cnc_part2"        file="cnc_part2.stl"        scale="0.20 0.20 0.20"/>
+    <mesh name="cnc_part3"        file="cnc_part3.stl"        scale="0.20 0.20 0.20"/>
+    <mesh name="eixo_cnc"         file="eixo_cnc.stl"         scale="0.00035 0.00035 0.00035"/>
+    <mesh name="esteira"          file="esteira.stl"          scale="0.001 0.001 0.001"/>
+    <mesh name="leitor_rfid"      file="leitor_rfid.stl"      scale="0.001 0.001 0.001"/>
+    <mesh name="estacao_inspecao" file="estacao_inspecao.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="esp32_cam"        file="esp32_cam.stl"        scale="0.001 0.001 0.001"/>
+    <mesh name="cacamba_refugo"   file="cacamba_refugo.stl"   scale="0.001 0.001 0.001"/>
+    <mesh name="pallet"           file="pallet.stl"           scale="0.001 0.001 0.001"/>
+    <mesh name="peca_w22_carcaca" file="peca_w22_carcaca.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="peca_w12_flange"  file="peca_w12_flange.stl"  scale="0.001 0.001 0.001"/>
   </asset>
 
   <worldbody>
-    <light pos="0.1 -0.2 0.5" dir="0 0.3 -1" diffuse="0.8 0.8 0.8"/>
-    <geom name="chao" type="plane" pos="0 0 0.030236" size="0.5 0.5 0.01" contype="1" conaffinity="1" rgba="0.88 0.88 0.88 1" friction="1.5 0.08 0.04" solref="0.012 1.2"/>
+    <light pos="0.1 -0.2 0.65" dir="0 0.25 -1" diffuse="0.82 0.82 0.82"/>
+    <light pos="-0.2 0.3 0.55" dir="0.2 -0.2 -1" diffuse="0.45 0.45 0.50"/>
 
-    <!-- Marcadores visuais sutis das zonas de coleta/soltura no chão -->
-    <geom name="zona_centro"   type="cylinder" pos="0.02355 0.1558 0.0303" size="0.016 0.0002" rgba="0.20 0.65 0.95 0.35"/>
-    <geom name="zona_esquerda" type="cylinder" pos="-0.0415 0.1310 0.0303" size="0.016 0.0002" rgba="0.25 0.80 0.40 0.35"/>
-    <geom name="zona_direita"  type="cylinder" pos="0.0878  0.1308 0.0303" size="0.016 0.0002" rgba="0.95 0.55 0.20 0.35"/>
+    <!-- Plano físico de contato no topo da Base Plataforma (Z = 30.236 mm) -->
+    <geom name="chao" type="plane" pos="0 0 0.030236" size="0.6 0.6 0.01" contype="1" conaffinity="1" rgba="0.88 0.88 0.88 0" friction="1.5 0.08 0.04" solref="0.012 1.2"/>
+    <!-- Piso externo abaixo da plataforma (Z = 5.236 mm) -->
+    <geom name="piso_fabrica" type="plane" pos="0 0 0.005236" size="1.2 1.2 0.01" rgba="0.85 0.87 0.90 1"/>
 
-    <!-- Elo 0: Base fixa -->
+    <!-- Marcadores luminosos das estações de alcance do robô -->
+    <geom name="zona_cnc"      type="cylinder" pos="0.0228  0.1559 0.0304" size="0.015 0.0003" rgba="0.20 0.65 0.95 0.55"/>
+    <geom name="zona_esteira1" type="cylinder" pos="0.1005  0.1213 0.0304" size="0.015 0.0003" rgba="0.12 0.55 0.95 0.55"/>
+    <geom name="zona_esteira2" type="cylinder" pos="0.1222  0.0837 0.0304" size="0.015 0.0003" rgba="0.95 0.60 0.15 0.55"/>
+    <geom name="zona_inspecao" type="cylinder" pos="-0.0628 0.1113 0.0304" size="0.015 0.0003" rgba="0.60 0.35 0.95 0.55"/>
+    <geom name="zona_cacamba"  type="cylinder" pos="-0.0741 0.0123 0.0304" size="0.015 0.0003" rgba="0.95 0.25 0.25 0.55"/>
+    <geom name="zona_pallet"   type="cylinder" pos="0.1197  0.0123 0.0304" size="0.015 0.0003" rgba="0.20 0.85 0.45 0.55"/>
+
+    <!-- ==================== 1. NORTE: CENTRO DE USINAGEM CNC + EIXO MÓVEL ==================== -->
+    <body name="centro_usinagem_cnc" pos="0.0228 0.228 0.030236">
+      <geom type="mesh" mesh="cnc_part1" material="cnc_gabinete"/>
+      <geom type="mesh" mesh="cnc_part2" material="cnc_gabinete"/>
+      <geom type="mesh" mesh="cnc_part3" material="cnc_gabinete"/>
+      <geom name="cnc_beacon" type="cylinder" pos="0.065 -0.040 0.165" size="0.008 0.012" rgba="0.20 0.65 0.95 0.4"/>
+      <body name="cnc_spindle_head" pos="0 -0.055 0.065">
+        <geom name="cnc_spindle_geom" type="mesh" mesh="eixo_cnc" material="cnc_eixo"/>
+        <geom name="cnc_laser_beam" type="cylinder" pos="0 -0.015 -0.035" size="0.012 0.025" rgba="0.2 0.8 1.0 0.0"/>
+      </body>
+    </body>
+
+    <!-- ==================== 2. ALIMENTAÇÃO: DUAS ESTEIRAS (ESQ=W22, DIR=W12) + ÚNICO LEITOR RFID ==================== -->
+    <!-- Esteira da Esquerda: Exclusiva para o modelo W22 (Carcaça de Motor) -->
+    <body name="esteira_esquerda_w22" pos="0.106 0.1213 0.030236">
+      <geom name="esteira_w22_geom" type="mesh" mesh="esteira" material="esteira_metal"/>
+      <!-- ÚNICO Leitor RFID posicionado junto à esteira para atender ambos os modelos (W22 e W12) -->
+      <geom type="mesh" mesh="leitor_rfid" material="rfid_azul" pos="0.105 -0.018 0"/>
+      <geom name="rfid_beam" type="cylinder" pos="0.105 -0.018 0.035" size="0.024 0.018" rgba="0.1 0.7 1.0 0.0"/>
+      <!-- Carcaça W22 em espera no início da Esteira Esquerda -->
+      <geom name="peca_fila_w22" type="mesh" mesh="peca_w22_carcaca" material="w22_azul_weg" pos="0.148 0 0.036"/>
+    </body>
+
+    <!-- Esteira da Direita: Exclusiva para o modelo W12 (Peça Flangeada Distinta) -->
+    <body name="esteira_direita_w12" pos="0.128 0.0837 0.030236">
+      <geom name="esteira_w12_geom" type="mesh" mesh="esteira" material="esteira_metal"/>
+      <!-- Peça W12 em espera no início da Esteira Direita -->
+      <geom name="peca_fila_w12" type="mesh" mesh="peca_w12_flange" material="w12_bronze" pos="0.148 0 0.035"/>
+    </body>
+
+    <!-- ==================== 3. OESTE: ESTAÇÃO DE INSPEÇÃO / VISÃO (ESP32-CAM) ==================== -->
+    <body name="estacao_visao_esp32cam" pos="-0.108 0.1113 0.030236">
+      <geom type="mesh" mesh="estacao_inspecao" material="inspecao_roxo"/>
+      <geom type="mesh" mesh="esp32_cam"        material="esp32cam_preto"/>
+      <geom name="cam_beam" type="cylinder" pos="0.020 0 0.040" size="0.024 0.032" rgba="0.60 0.35 0.95 0.12"/>
+    </body>
+
+    <!-- ==================== 4. SAÍDA / TRIAGEM: LIXEIRA DE REFUGO E PALETE LADO A LADO ==================== -->
+    <!-- Lixeira / Container de Refugo (Peças Reprovadas - NOK) -->
+    <body name="cacamba_descarte_nok" pos="-0.095 -0.012 0.030236">
+      <geom type="mesh" mesh="cacamba_refugo" material="cacamba_azul"/>
+      <!-- Slots dinâmicos de peças reprovadas dentro do container (iniciam invisíveis, aparecem conforme reprovação) -->
+      <geom name="nok_slot_1" type="mesh" mesh="peca_w22_carcaca" rgba="0.92 0.22 0.22 0.0" pos="-0.012  0.006 0.013"/>
+      <geom name="nok_slot_2" type="mesh" mesh="peca_w12_flange"  rgba="0.92 0.22 0.22 0.0" pos=" 0.012 -0.006 0.012"/>
+      <geom name="nok_slot_3" type="mesh" mesh="peca_w22_carcaca" rgba="0.92 0.22 0.22 0.0" pos=" 0.012  0.008 0.013"/>
+      <geom name="nok_slot_4" type="mesh" mesh="peca_w12_flange"  rgba="0.92 0.22 0.22 0.0" pos="-0.012 -0.008 0.012"/>
+    </body>
+
+    <!-- Palete de Peças Aprovadas (OK) ao lado da área de triagem -->
+    <body name="pallet_pecas_ok" pos="0.140 -0.012 0.030236">
+      <geom type="mesh" mesh="pallet" material="pallet_madeira"/>
+      <!-- Slots dinâmicos de peças aprovadas no palete (iniciam invisíveis, preenchem conforme aprovação) -->
+      <geom name="ok_slot_1" type="mesh" mesh="peca_w22_carcaca" rgba="0.18 0.78 0.42 0.0" pos="-0.025 -0.016 0.026"/>
+      <geom name="ok_slot_2" type="mesh" mesh="peca_w12_flange"  rgba="0.18 0.78 0.42 0.0" pos=" 0.000 -0.016 0.025"/>
+      <geom name="ok_slot_3" type="mesh" mesh="peca_w22_carcaca" rgba="0.18 0.78 0.42 0.0" pos=" 0.025 -0.016 0.026"/>
+      <geom name="ok_slot_4" type="mesh" mesh="peca_w12_flange"  rgba="0.18 0.78 0.42 0.0" pos="-0.025  0.016 0.025"/>
+      <geom name="ok_slot_5" type="mesh" mesh="peca_w22_carcaca" rgba="0.18 0.78 0.42 0.0" pos=" 0.000  0.016 0.026"/>
+      <geom name="ok_slot_6" type="mesh" mesh="peca_w12_flange"  rgba="0.18 0.78 0.42 0.0" pos=" 0.025  0.016 0.025"/>
+    </body>
+
+    <!-- ==================== CENTRO: ROBÔ MANIPULADOR + BASE PLATAFORMA ==================== -->
     <body name="base" pos="0 0 0">
+      <geom type="mesh" mesh="base_plataforma" material="grafite_plataforma"/>
       <geom type="mesh" mesh="base_servo" material="azul_base"/>
 
-      <!-- Elo 1: Tampa giratória (J1 - Servo MG90 Base: -90° a +90° em Z) -->
       <body name="tampa" pos="0 0 0">
-        <joint name="j1_base" type="hinge" axis="0 0 1" pos="0.022828 0.051405 0.054312" range="-90 90"/>
+        <joint name="j1_base" type="hinge" axis="0 0 1" pos="0.022828 0.051405 0.054312" range="-120 120"/>
         <geom type="mesh" mesh="tampa" material="azul_tampa"/>
 
-        <!-- Elo 2: Braço 1 (J2 - Servo MG90 Ombro: limite seguro -72° a +60° em X) -->
         <body name="braco_1" pos="0 0 0">
           <joint name="j2_ombro" type="hinge" axis="1 0 0" pos="0.034824 0.057804 0.077586" range="-72 60"/>
           <geom type="mesh" mesh="braco_1" material="azul_elo1"/>
 
-          <!-- Elo 3: Braço 2 + Suporte da Garra (J3 - Servo MG90 Cotovelo: limite seguro -35° a +65° em X) -->
           <body name="braco_2" pos="0 0 0">
             <joint name="j3_cotovelo" type="hinge" axis="1 0 0" pos="0.022953 0.012061 0.123375" range="-35 65"/>
             <geom type="mesh" mesh="braco_2"    material="azul_elo2"/>
             <geom type="mesh" mesh="base_garra" material="azul_tampa"/>
             <site name="grip_center" pos="0.02355 0.12649 0.10696" size="0.0025" group="4" rgba="0 0 0 0"/>
 
-            <!-- Dedo Esquerdo (J4_esq - Giro em +Z: 0° fechada view_mockup a +38° aberta) -->
             <body name="garra_esquerda" pos="0 0 0">
               <joint name="j4_garra_esq" type="hinge" axis="0 0 1" pos="0.013974 0.093787 0.113545" range="0 38"/>
               <geom type="mesh" mesh="garra_esquerda" material="azul_garra"/>
-              <!-- Colisores invisíveis para preensão física estável da bolinha -->
               <geom class="finger_pad" fromto="0.016 0.108 0.1075 0.013 0.126 0.1075"/>
               <geom class="finger_pad" fromto="0.016 0.108 0.1170 0.013 0.126 0.1170"/>
               <geom class="finger_pad" fromto="0.013 0.126 0.1075 0.022 0.140 0.1075"/>
               <geom class="finger_pad" fromto="0.013 0.126 0.1170 0.022 0.140 0.1170"/>
             </body>
 
-            <!-- Dedo Direito (J4_dir - Giro em -Z: 0° fechada view_mockup a +38° aberta) -->
             <body name="garra_direita" pos="0 0 0">
               <joint name="j4_garra_dir" type="hinge" axis="0 0 -1" pos="0.032474 0.093787 0.113545" range="0 38"/>
               <geom type="mesh" mesh="garra_direita" material="azul_garra"/>
-              <!-- Colisores invisíveis para preensão física estável da bolinha -->
               <geom class="finger_pad" fromto="0.031 0.108 0.1075 0.034 0.126 0.1075"/>
               <geom class="finger_pad" fromto="0.031 0.108 0.1170 0.034 0.126 0.1170"/>
               <geom class="finger_pad" fromto="0.034 0.126 0.1075 0.025 0.140 0.1075"/>
@@ -97,22 +189,24 @@
       </body>
     </body>
 
-    <!-- Bolinha interativa para o desafio de pick-and-place -->
-    <body name="bolinha" pos="0.02355 0.1558 0.0410">
-      <joint name="bolinha_free" type="free" damping="0.0012"/>
-      <geom name="bolinha_geom" type="sphere" size="0.0105" mass="0.004" contype="1" conaffinity="1" rgba="1.0 0.45 0.05 1.0" friction="2.5 0.08 0.04" condim="4"/>
+    <!-- Peça de Processo Ativa (NÃO é bola: alterna a visibilidade entre Carcaça W22 e Peça W12 no início do ciclo) -->
+    <body name="bolinha" pos="0.1005 0.1213 0.0410">
+      <joint name="bolinha_free" type="free" damping="0.002"/>
+      <!-- Colisor físico invisível para estabilidade de apoio -->
+      <geom name="bolinha_geom" type="sphere" size="0.0105" mass="0.004" group="4" contype="1" conaffinity="1" rgba="0 0 0 0" friction="2.8 0.08 0.04" condim="4"/>
+      <!-- Representação 3D da Carcaça W22 (Esteira Esquerda) -->
+      <geom name="peca_w22_geom" type="mesh" mesh="peca_w22_carcaca" rgba="0.10 0.48 0.86 1.0"/>
+      <!-- Representação 3D da Peça W12 (Esteira Direita) -->
+      <geom name="peca_w12_geom" type="mesh" mesh="peca_w12_flange"  rgba="0.90 0.55 0.18 0.0"/>
     </body>
   </worldbody>
 
-  <!-- Acoplamento por engrenagem entre os dois dedos da garra (abrem e fecham simetricamente) -->
   <equality>
     <joint joint1="j4_garra_dir" joint2="j4_garra_esq" polycoef="0 1 0 0 0" solref="0.004 1" solimp="0.98 0.995 0.0005"/>
   </equality>
 
-  <!-- Atuadores de posição calibrados para Servos MG90 com limites anti-colisão:
-       ctrlrange em radianos: J1 [-90°,+90°], J2 [-72°,+60°], J3 [-35°,+65°], J4 [0°,+38°] -->
   <actuator>
-    <position name="servo_j1_base"     joint="j1_base"      kp="4.5" kv="0.30" forcerange="-0.50 0.50" ctrlrange="-1.5708 1.5708"/>
+    <position name="servo_j1_base"     joint="j1_base"      kp="4.5" kv="0.30" forcerange="-0.50 0.50" ctrlrange="-2.0944 2.0944"/>
     <position name="servo_j2_ombro"    joint="j2_ombro"     kp="6.5" kv="0.38" forcerange="-0.65 0.65" ctrlrange="-1.2566 1.0472"/>
     <position name="servo_j3_cotovelo" joint="j3_cotovelo"  kp="6.5" kv="0.38" forcerange="-0.65 0.65" ctrlrange="-0.6109 1.1345"/>
     <position name="servo_j4_garra"    joint="j4_garra_esq" kp="3.5" kv="0.20" forcerange="-0.40 0.40" ctrlrange="0.0000 0.6632"/>

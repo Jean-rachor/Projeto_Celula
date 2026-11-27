@@ -1,22 +1,20 @@
-"""Simulador interativo realista do braço robótico 4-DOF (Servos MG90 + PCA9685 + ESP32) no MuJoCo.
+"""Simulador Didático da Célula CNC Automática (Gêmeo Digital 4-DOF + Fluxograma Interativo).
 
-Funcionalidades:
-1. Calibração em Zero Graus (idêntica ao sim/view_mockup.py):
-   - Em 0.0° (pulso de 1500 us / tick 307 no PCA9685 a 50 Hz), todas as 4 juntas ficam
-     exatamente na pose de montagem do `view_mockup.py`.
-2. Modo Manual com sensibilidade reduzida e suavização de velocidade dos servos MG90:
-   - Exibe em tempo real para cada junta: Ângulo (°), Pulso (us) e Tick PWM 12-bit (0..4095) do PCA9685.
-   - Ponte Serial USB em tempo real (115200 baud) para enviar os sinais diretamente ao ESP32.
-3. Modo Desafio (Loop infinito Pick-and-Drop):
-   - Localiza a bolinha no chão em tempo real, calcula a Cinemática Inversa 3D exata,
-   - Abre a garra, desce até a bolinha, fecha a garra com física real de contato,
-   - Levanta a bolinha, gira a base até a próxima zona e solta a bolinha no chão em loop contínuo.
+Fluxo Operacional Didático:
+  1. IDENTIFICAR  -> Único Leitor RFID identifica o modelo selecionado (W22 ou W12) e carrega o setup correspondente.
+  2. ALIMENTAR    -> A peça entra pela esteira exclusiva do seu modelo:
+                     - Esteira da Esquerda: exclusiva para W22 (Carcaça de motor aletada).
+                     - Esteira da Direita:  exclusiva para W12 (Peça/Flange escalonada distinta).
+  3. CARREGAR CNC -> Robô coleta a peça na esteira ativa (presa suavemente à garra) e a posiciona no CNC.
+  4. USINAR       -> Centro de Usinagem CNC executa o ciclo correspondente ao setup carregado pelo RFID.
+  5. INSPEÇÃO     -> Robô retira a mesma peça do CNC e a leva até a Estação de Visão Computacional.
+  6. ANALISAR     -> Visão Computacional inspeciona a peça e PAUSA O FLUXO aguardando decisão manual explícita:
+                     [✓ APROVAR -> PALETE] ou [✗ REPROVAR -> REFUGO].
+  7. SEPARAR      -> Somente após a escolha do usuário, o robô transporta a mesma peça:
+                     - Aprovada  -> Palete de Peças Boas.
+                     - Reprovada -> Lixeira / Container de Refugo (ao lado do palete).
 
-Uso:
-  python sim/simulador.py                   # Abre em Modo Manual + Painel MG90/PCA9685
-  python sim/simulador.py --desafio         # Já inicia executando o Loop de pegar e soltar a bolinha
-  python sim/simulador.py --port COM3       # Conecta ao ESP32 na porta COM3 em tempo real
-  python sim/simulador.py --no-gui          # Usa apenas a janela 3D do MuJoCo (sem painel Tkinter)
+Nota: Simulação 100% visual e local (não conecta nem envia comandos a equipamentos reais).
 """
 import os
 import sys
@@ -41,14 +39,6 @@ import numpy as np
 import mujoco
 import mujoco.viewer
 
-import socket
-
-try:
-    import serial
-    import serial.tools.list_ports
-except ImportError:
-    serial = None
-
 XML_DEFAULT = os.path.abspath(os.path.join(HERE, "..", "models", "arm.xml"))
 
 # Coordenadas exatas dos pivôs no frame neutro (extraídas do CAD / STLs em metros)
@@ -57,37 +47,46 @@ P_J2 = np.array([0.034824, 0.057804, 0.077586])
 P_J3 = np.array([0.022953, 0.012061, 0.123375])
 P_GRIP0 = np.array([0.023550, 0.126490, 0.106960])
 Z_FLOOR = 0.030236
-BALL_SPAWN_POS = np.array([0.02355, 0.1558, 0.0410])
 
-# Limites operacionais seguros de cada junta (evitam colisão mecânica entre elos e contra a base/chão)
-J1_MIN_DEG, J1_MAX_DEG = -90.0, 90.0   # Base: 544 us .. 2400 us (tick 111 .. 492)
-J2_MIN_DEG, J2_MAX_DEG = -72.0, 60.0   # Ombro: 735 us .. 2100 us (tick 151 .. 430)
-J3_MIN_DEG, J3_MAX_DEG = -35.0, 65.0   # Cotovelo: 1128 us .. 2150 us (tick 231 .. 440)
-GARRA_MIN_DEG = 0.0                    # Garra fechada (0.0° = 1500 us / tick 307 = view_mockup.py)
-GARRA_MAX_DEG = 38.0                   # Garra aberta (+38.0° = 1880 us / tick 385)
+# Coordenadas das Estações da Célula (no raio de alcance cinemático R = 104.5 mm do robô)
+# Esteira Esquerda -> Exclusiva W22 (Carcaça)
+POS_ESTEIRA_ESQ_W22_START = np.array([0.2150, 0.1213, 0.0442])
+POS_ESTEIRA_ESQ_W22_PICK  = np.array([0.1005, 0.1213, 0.0442])
+
+# Esteira Direita -> Exclusiva W12 (Peça Flangeada)
+POS_ESTEIRA_DIR_W12_START = np.array([0.2350, 0.0837, 0.0442])
+POS_ESTEIRA_DIR_W12_PICK  = np.array([0.1222, 0.0837, 0.0442])
+
+# CNC, Visão Computacional, Lixeira/Refugo e Palete
+POS_CNC_MESA     = np.array([0.0228,  0.1559, 0.0442])
+POS_INSPECAO_CAM = np.array([-0.0628, 0.1113, 0.0442])
+POS_CACAMBA_NOK  = np.array([-0.0741, 0.0123, 0.0520])
+POS_PALLET_OK    = np.array([0.1197,  0.0123, 0.0520])
+
+BALL_SPAWN_POS = POS_ESTEIRA_ESQ_W22_PICK.copy()
+
+# Limites operacionais seguros das 4 juntas
+J1_MIN_DEG, J1_MAX_DEG = -120.0, 120.0
+J2_MIN_DEG, J2_MAX_DEG = -72.0, 60.0
+J3_MIN_DEG, J3_MAX_DEG = -35.0, 65.0
+GARRA_MIN_DEG = 0.0
+GARRA_MAX_DEG = 38.0
 
 JOINT_MIN_DEGS = (J1_MIN_DEG, J2_MIN_DEG, J3_MIN_DEG, GARRA_MIN_DEG)
 JOINT_MAX_DEGS = (J1_MAX_DEG, J2_MAX_DEG, J3_MAX_DEG, GARRA_MAX_DEG)
 
-# Constantes seguras do Servo MG90 + PCA9685 (padrão oficial Arduino Servo.h / Wokwi)
 PCA9685_FREQ_HZ = 50.0
-MG90_MIN_US = 544.0      # -90.0° (tick ~111)
-MG90_CENTER_US = 1500.0  #   0.0° (tick 307 — Pose do view_mockup.py)
-MG90_MAX_US = 2400.0     # +90.0° (tick ~492)
+MG90_MIN_US = 544.0
+MG90_CENTER_US = 1500.0
+MG90_MAX_US = 2400.0
 
 
 def j3_min_safe_for_j2(j2_deg: float) -> float:
-    """Retorna o ângulo mínimo permitido para o cotovelo J3 em função do ombro J2
-    para garantir que a garra e o antebraço nunca colidam com o chão (folga >= 3.5 mm).
-    """
     val = 0.0051 * (j2_deg * j2_deg) - 0.520 * j2_deg - 35.2
     return max(J3_MIN_DEG, min(J3_MAX_DEG, val))
 
 
 def clamp_safe_workspace(j1_deg: float, j2_deg: float, j3_deg: float, j4_deg: float):
-    """Aplica os limites individuais das 4 juntas e a restrição cinemática acoplada (J2, J3)
-    contra colisão com o solo.
-    """
     j1 = max(J1_MIN_DEG, min(J1_MAX_DEG, float(j1_deg)))
     j2 = max(J2_MIN_DEG, min(J2_MAX_DEG, float(j2_deg)))
     j3_floor_min = j3_min_safe_for_j2(j2)
@@ -97,7 +96,6 @@ def clamp_safe_workspace(j1_deg: float, j2_deg: float, j3_deg: float, j4_deg: fl
 
 
 def deg_to_pca9685(deg: float, freq_hz: float = PCA9685_FREQ_HZ):
-    """Converte o ângulo da junta (em graus, 0° = view_mockup.py) em (pulso_us, tick_12bit) do PCA9685."""
     clamped = max(-90.0, min(90.0, float(deg)))
     if clamped >= 0.0:
         pulse_us = MG90_CENTER_US + (clamped / 90.0) * (MG90_MAX_US - MG90_CENTER_US)
@@ -110,11 +108,7 @@ def deg_to_pca9685(deg: float, freq_hz: float = PCA9685_FREQ_HZ):
 
 
 def solve_ik_3d(x: float, y: float, z: float):
-    """Cinemática Inversa 3D analítica para posicionar o centro da garra em (x, y, z).
-
-    Retorna (j1_deg, j2_deg, j3_deg) dentro dos limites operacionais seguros e sem colisão com o solo,
-    ou None se o ponto estiver fora do alcance seguro.
-    """
+    """Cinemática Inversa 3D analítica para posicionar o centro da garra em (x, y, z)."""
     z_safe = max(float(z), Z_FLOOR + 0.0135)
     dx = x - P_J1[0]
     dy = y - P_J1[1]
@@ -157,298 +151,584 @@ def solve_ik_3d(x: float, y: float, z: float):
     return best[1:] if best else None
 
 
-def reset_ball(model: mujoco.MjModel, data: mujoco.MjData, pos=BALL_SPAWN_POS):
-    """Reposiciona a bolinha suavemente no chão com velocidade zero."""
+def set_piece_pose(model: mujoco.MjModel, data: mujoco.MjData, pos, yaw_rad: float = 0.0):
+    """Atualiza suavemente a posição e orientação da peça do processo sem saltos."""
     ball_jnt_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "bolinha_free")
     if ball_jnt_id >= 0:
         qpos_adr = model.jnt_qposadr[ball_jnt_id]
         qvel_adr = model.jnt_dofadr[ball_jnt_id]
         data.qpos[qpos_adr : qpos_adr + 3] = pos
-        data.qpos[qpos_adr + 3 : qpos_adr + 7] = [1.0, 0.0, 0.0, 0.0]
+        cy = math.cos(yaw_rad * 0.5)
+        sy = math.sin(yaw_rad * 0.5)
+        data.qpos[qpos_adr + 3 : qpos_adr + 7] = [cy, 0.0, 0.0, sy]
         data.qvel[qvel_adr : qvel_adr + 6] = 0.0
-        mujoco.mj_forward(model, data)
 
 
-class ESP32SerialBridge:
-    """Ponte híbrida (TCP Socket para Wokwi localhost:4000 / PySerial para COMx USB) entre MuJoCo e ESP32."""
+def reset_ball(model: mujoco.MjModel, data: mujoco.MjData, pos=BALL_SPAWN_POS):
+    set_piece_pose(model, data, pos, 0.0)
+    mujoco.mj_forward(model, data)
+
+
+class VirtualControllerBridge:
+    """Simulador local de telemetria (não abre conexões nem envia comandos a equipamentos reais)."""
 
     def __init__(self, port: str = "", baud: int = 115200):
-        self.port = port
+        self.port = "SIM-LOCAL"
         self.baud = baud
-        self.ser = None
-        self.sock = None
-        self.last_send_time = 0.0
-        self.last_auto_probe = 0.0
-        self.auto_wokwi = True
-        self.rx_buffer = ""
-        self.last_rx_line = ""
-        self.status_msg = "Aguardando Wokwi (localhost:4000)..."
-        if port:
-            self.connect(port)
-        else:
-            self.try_auto_connect_wokwi()
+        self.auto_wokwi = False
+        self.status_msg = "SIMULAÇÃO VISUAL LOCAL (SEM HARDWARE REAL)"
 
     @property
     def is_connected(self) -> bool:
-        if self.sock is not None:
-            return True
-        return self.ser is not None and self.ser.is_open
+        return False
 
-    def try_auto_connect_wokwi(self) -> bool:
-        """Se desconectado e o Wokwi estiver rodando no VS Code (porta TCP 4000 em IPv6 ::1 ou IPv4), conecta direto!"""
-        if self.is_connected or not self.auto_wokwi:
-            return self.is_connected
-        now = time.time()
-        if (now - self.last_auto_probe) < 1.0:
-            return False
-        self.last_auto_probe = now
-        return self.connect("wokwi", quiet=True)
-
-    def connect(self, port: str, quiet: bool = False) -> bool:
-        self.disconnect()
-        target = port.strip()
-        if not target or target.lower() in ("wokwi", "localhost:4000", "4000", "rfc2217://localhost:4000"):
-            try:
-                sock = socket.create_connection(("localhost", 4000), timeout=0.15)
-                sock.sendall(b"\n")
-                sock.setblocking(False)
-                self.sock = sock
-                self.rx_buffer = ""
-                self.port = "wokwi"
-                self.status_msg = "Conectado: Wokwi (localhost:4000)"
-                print("[ESP32 Wokwi] Conectado com sucesso em localhost:4000!", flush=True)
-                return True
-            except Exception as e:
-                self.sock = None
-                self.status_msg = "Wokwi (porta 4000) aguardando Play..."
-                if not quiet:
-                    print(f"[ESP32 Wokwi] Porta localhost:4000 ainda fechada ({e})", flush=True)
-                return False
-
-        if serial is None:
-            self.status_msg = "pyserial não instalado"
-            return False
-        try:
-            self.ser = serial.Serial(target, baudrate=self.baud, timeout=0.0, write_timeout=0.02)
-            self.port = target
-            self.status_msg = f"Conectado: {target}"
-            print(f"[ESP32 Serial] Conectado em {target} ({self.baud} baud)", flush=True)
-            return True
-        except Exception as e:
-            self.ser = None
-            self.status_msg = f"Sem conexão ({target})"
-            if not quiet:
-                print(f"[ESP32 Serial] Falha ao abrir {target}: {e}", flush=True)
-            return False
+    def connect(self, port: str = "", quiet: bool = False) -> bool:
+        self.status_msg = "MODO SIMULAÇÃO VISUAL (OFFLINE)"
+        return False
 
     def disconnect(self):
-        if self.sock is not None:
-            try:
-                self.sock.close()
-            except Exception:
-                pass
-            self.sock = None
-        if self.ser is not None:
-            try:
-                self.ser.close()
-            except Exception:
-                pass
-            self.ser = None
-        self.status_msg = "Desconectado"
-
-    def poll_incoming(self):
-        """Lê respostas enviadas pelo ESP32 via Socket (Wokwi) ou Serial USB e imprime no terminal."""
-        if not self.is_connected:
-            return
-        try:
-            raw = ""
-            if self.sock is not None:
-                try:
-                    data = self.sock.recv(4096)
-                    if data == b"":
-                        # Conexão fechada pelo Wokwi (ex: parou a simulação)
-                        self.disconnect()
-                        return
-                    raw = data.decode("utf-8", errors="replace")
-                except BlockingIOError:
-                    return
-            elif self.ser is not None:
-                waiting = self.ser.in_waiting
-                if waiting > 0:
-                    raw = self.ser.read(waiting).decode("utf-8", errors="replace")
-            if not raw:
-                return
-            self.rx_buffer += raw
-            while "\n" in self.rx_buffer:
-                line, self.rx_buffer = self.rx_buffer.split("\n", 1)
-                line_s = line.strip()
-                if line_s:
-                    self.last_rx_line = line_s
-                    print(f"[ESP32 -> PC] {line_s}", flush=True)
-        except Exception:
-            self.disconnect()
+        self.status_msg = "SIMULAÇÃO VISUAL LOCAL"
 
     def send_command(self, line: str):
-        if not self.is_connected:
-            self.try_auto_connect_wokwi()
-        if not self.is_connected:
-            return
-        try:
-            if not line.endswith("\n"):
-                line += "\n"
-            payload = line.encode("ascii", errors="ignore")
-            if self.sock is not None:
-                self.sock.sendall(payload)
-            elif self.ser is not None:
-                self.ser.write(payload)
-        except Exception as e:
-            self.status_msg = f"Erro envio: {e}"
-            self.disconnect()
+        pass
 
     def stream_joints_deg(self, degs):
-        """Envia S:j1,j2,j3,j4 em até 30 Hz (a cada 33 ms) para o ESP32 / Wokwi."""
-        if not self.is_connected:
-            self.try_auto_connect_wokwi()
-            if not self.is_connected:
-                return
-        self.poll_incoming()
-        now = time.time()
-        if (now - self.last_send_time) < 0.033:
-            return
-        self.last_send_time = now
-        cmd = f"S:{degs[0]:.1f},{degs[1]:.1f},{degs[2]:.1f},{degs[3]:.1f}\n"
-        self.send_command(cmd)
+        pass
 
 
-class PickAndDropLoopController:
-    """Máquina de estados para o desafio de pegar a bolinha e soltar no chão em loop."""
+class CelulaCNCFlowController:
+    """Controlador Didático das 7 Etapas da Célula CNC com Pausa Obrigatória de Inspeção."""
 
-    DROP_ZONES_J1 = [40.0, -40.0, 0.0]  # Esquerda (+40°), Direita (-40°), Centro (0°)
+    FLOW_STAGES = [
+        (1, "1. RFID SETUP",   "Leitor RFID único identifica W12/W22", "#0ea5e9"),
+        (2, "2. ALIMENTAR",    "Esteira exclusiva avança a peça",      "#0284c7"),
+        (3, "3. CARREGAR CNC", "Robô coleta na esteira e carrega CNC", "#2563eb"),
+        (4, "4. USINAR",       "CNC executa programa do setup RFID",   "#3b82f6"),
+        (5, "5. P/ INSPEÇÃO",  "Robô leva mesma peça à Visão",         "#7c3aed"),
+        (6, "6. VISÃO (PAUSA)", "Aguarda escolha: Aprovar / Reprovar", "#d97706"),
+        (7, "7. SEPARAR",      "Robô leva ao Palete ou ao Refugo",     "#10b981"),
+    ]
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData):
         self.model = model
         self.data = data
         self.ball_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "bolinha")
+        self.w22_geom_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "peca_w22_geom")
+        self.w12_geom_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "peca_w12_geom")
+        self.esteira_w22_geom_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "esteira_w22_geom")
+        self.esteira_w12_geom_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "esteira_w12_geom")
+        self.rfid_beam_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "rfid_beam")
+        self.cam_beam_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "cam_beam")
+        self.cnc_beacon_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "cnc_beacon")
+        self.cnc_laser_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "cnc_laser_beam")
+        self.spindle_body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "cnc_spindle_head")
+        self.grip_site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "grip_center")
+
+        self.ok_slot_ids = [
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"ok_slot_{i}") for i in range(1, 7)
+        ]
+        self.nok_slot_ids = [
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"nok_slot_{i}") for i in range(1, 5)
+        ]
+
+        # Contadores separados por modelo (W12 / W22) e por destino (palete / refugo)
+        self.stats = {
+            "W22": {"palete": 0, "refugo": 0},
+            "W12": {"palete": 0, "refugo": 0},
+        }
         self.cycle_count = 0
-        self.zone_idx = 0
-        self.phase_idx = 0
+        self.current_stage = 1
+        self.sub_phase = 0
         self.phase_time = 0.0
-        self.phase_duration = 0.8
+        self.phase_duration = 1.0
+
+        # Seleção de modelo: "AUTO" (alterna W22 e W12), "W22" (Esteira Esquerda) ou "W12" (Esteira Direita)
+        self.selected_model_mode = "AUTO"
+        self.active_model = "W22"          # "W22" (Carcaça) ou "W12" (Flange)
+        self.active_conveyor_name = "Esteira Esquerda (Exclusiva W22)"
+        self.active_setup_name = "SETUP-W22 · Desbaste & Furação Carcaça"
+        self.active_equipment = "Leitor RFID Único"
+        self.indicated_destination = "Aguardando Inspeção Visual"
+
+        # Estado da escolha manual obrigatória após a inspeção visual (Etapa 6)
+        self.waiting_verdict = False
+        self.verdict_approved = None       # True = Aprovar (Palete), False = Reprovar (Refugo)
+
+        self.status_text = "Pronto para iniciar ciclo didático"
+        self.carrying_piece = False
+        self.piece_pos = POS_ESTEIRA_ESQ_W22_START.copy()
+        self.piece_yaw = 0.0
+        self.grasp_offset = np.zeros(3)
+        self.release_start_pos = POS_CNC_MESA.copy()
+        self.release_target_pos = POS_CNC_MESA.copy()
+
         self.start_ctrl_deg = np.zeros(4)
         self.target_ctrl_deg = np.zeros(4)
-        self.sol_hover = (0.0, -52.0, 21.0)
-        self.sol_grasp = (0.0, -73.0, 27.0)
-        self.drop_j1 = 40.0
-        self.status_text = "Pronto"
 
-    def start(self):
-        self.phase_idx = 0
-        self._prepare_next_cycle()
+        # Soluções IK 3D para cada estação
+        self.ik_w22_hover = solve_ik_3d(POS_ESTEIRA_ESQ_W22_PICK[0], POS_ESTEIRA_ESQ_W22_PICK[1], 0.076)
+        self.ik_w22_grasp = solve_ik_3d(POS_ESTEIRA_ESQ_W22_PICK[0], POS_ESTEIRA_ESQ_W22_PICK[1], 0.0442)
+        self.ik_w12_hover = solve_ik_3d(POS_ESTEIRA_DIR_W12_PICK[0], POS_ESTEIRA_DIR_W12_PICK[1], 0.076)
+        self.ik_w12_grasp = solve_ik_3d(POS_ESTEIRA_DIR_W12_PICK[0], POS_ESTEIRA_DIR_W12_PICK[1], 0.0442)
+        self.ik_cnc_hover = solve_ik_3d(POS_CNC_MESA[0], POS_CNC_MESA[1], 0.076)
+        self.ik_cnc_grasp = solve_ik_3d(POS_CNC_MESA[0], POS_CNC_MESA[1], 0.0442)
+        self.ik_cam_hover = solve_ik_3d(POS_INSPECAO_CAM[0], POS_INSPECAO_CAM[1], 0.076)
+        self.ik_cam_grasp = solve_ik_3d(POS_INSPECAO_CAM[0], POS_INSPECAO_CAM[1], 0.0442)
+        self.ik_ok_hover  = solve_ik_3d(POS_PALLET_OK[0], POS_PALLET_OK[1], 0.076)
+        self.ik_ok_drop   = solve_ik_3d(POS_PALLET_OK[0], POS_PALLET_OK[1], 0.052)
+        self.ik_nok_hover = solve_ik_3d(POS_CACAMBA_NOK[0], POS_CACAMBA_NOK[1], 0.076)
+        self.ik_nok_drop  = solve_ik_3d(POS_CACAMBA_NOK[0], POS_CACAMBA_NOK[1], 0.052)
+
+    @property
+    def ok_count(self) -> int:
+        return self.stats["W22"]["palete"] + self.stats["W12"]["palete"]
+
+    @property
+    def nok_count(self) -> int:
+        return self.stats["W22"]["refugo"] + self.stats["W12"]["refugo"]
+
+    def _set_geom_rgba(self, geom_id: int, rgba):
+        if geom_id >= 0:
+            self.model.geom_rgba[geom_id] = rgba
+
+    def _set_active_piece_color(self, rgb):
+        """Exibe apenas a malha do modelo ativo (Carcaça W22 ou Peça W12) com a cor atual do processo."""
+        if self.active_model == "W22":
+            self._set_geom_rgba(self.w22_geom_id, [rgb[0], rgb[1], rgb[2], 1.0])
+            self._set_geom_rgba(self.w12_geom_id, [0.0, 0.0, 0.0, 0.0])
+        else:
+            self._set_geom_rgba(self.w22_geom_id, [0.0, 0.0, 0.0, 0.0])
+            self._set_geom_rgba(self.w12_geom_id, [rgb[0], rgb[1], rgb[2], 1.0])
+
+    def _highlight_active_conveyor(self):
+        if self.active_model == "W22":
+            self._set_geom_rgba(self.esteira_w22_geom_id, [0.22, 0.46, 0.68, 1.0])
+            self._set_geom_rgba(self.esteira_w12_geom_id, [0.26, 0.30, 0.35, 1.0])
+        else:
+            self._set_geom_rgba(self.esteira_w22_geom_id, [0.26, 0.30, 0.35, 1.0])
+            self._set_geom_rgba(self.esteira_w12_geom_id, [0.58, 0.42, 0.20, 1.0])
 
     def _current_ctrl_deg(self) -> np.ndarray:
         return np.degrees(self.data.ctrl[:4].copy())
 
-    def _ensure_ball_reachable(self):
-        bx, by, bz = self.data.xpos[self.ball_id]
-        sol_h = solve_ik_3d(bx, by, 0.072)
-        sol_g = solve_ik_3d(bx, by, 0.0442)
-        if sol_h is None or sol_g is None or bz < Z_FLOOR - 0.01:
-            reset_ball(self.model, self.data, BALL_SPAWN_POS)
-            bx, by, bz = self.data.xpos[self.ball_id]
-            sol_h = solve_ik_3d(bx, by, 0.072)
-            sol_g = solve_ik_3d(bx, by, 0.0442)
-        self.sol_hover = sol_h
-        self.sol_grasp = sol_g
+    def cycle_model_selector(self):
+        """Alterna o seletor de modelo entre AUTO (W22/W12), Somente W22 (Esquerda) e Somente W12 (Direita)."""
+        modes = ["AUTO", "W22", "W12"]
+        nxt = modes[(modes.index(self.selected_model_mode) + 1) % len(modes)]
+        self.selected_model_mode = nxt
+        if nxt in ("W22", "W12") and self.current_stage in (1, 2):
+            self.active_model = nxt
+            self.jump_to_stage(1, preserve_cycle=True)
 
-    def _prepare_next_cycle(self):
-        self.cycle_count += 1
-        self._ensure_ball_reachable()
-        cur_j1 = self.sol_grasp[0]
-        candidate = self.DROP_ZONES_J1[self.zone_idx % len(self.DROP_ZONES_J1)]
-        if abs(candidate - cur_j1) < 15.0:
-            self.zone_idx += 1
-            candidate = self.DROP_ZONES_J1[self.zone_idx % len(self.DROP_ZONES_J1)]
-        self.drop_j1 = candidate
-        self.zone_idx += 1
-        self._enter_phase(1)
+    def select_specific_model(self, model_name: str):
+        if model_name in ("W22", "W12"):
+            self.selected_model_mode = model_name
+            self.active_model = model_name
+            self.jump_to_stage(1, preserve_cycle=True)
 
-    def _enter_phase(self, phase: int):
-        self.phase_idx = phase
+    def submit_verdict(self, approved: bool):
+        """Recebe a escolha manual explícita do usuário ('Aprovar' ou 'Reprovar') após a inspeção."""
+        if not self.waiting_verdict and self.current_stage != 6:
+            return
+        self.waiting_verdict = False
+        self.verdict_approved = bool(approved)
+        if approved:
+            self.indicated_destination = f"Palete de Peças Boas ({self.active_model} Aprovada)"
+            self._set_geom_rgba(self.cam_beam_id, [0.15, 0.90, 0.45, 0.65])
+            self._set_active_piece_color([0.18, 0.85, 0.42])
+        else:
+            self.indicated_destination = f"Lixeira / Refugo ({self.active_model} Reprovada)"
+            self._set_geom_rgba(self.cam_beam_id, [0.95, 0.20, 0.20, 0.65])
+            self._set_active_piece_color([0.95, 0.22, 0.22])
+        self._enter_subphase(70)
+
+    def start(self):
+        self.jump_to_stage(1)
+
+    def jump_to_stage(self, stage: int, preserve_cycle: bool = False):
+        """Transiciona para a etapa (1..7), respeitando o bloqueio obrigatório de veredito na etapa 7."""
+        stage = max(1, min(7, int(stage)))
+        if stage == 7 and self.verdict_approved is None:
+            # Não permite pular para o transporte final sem antes escolher Aprovar ou Reprovar
+            stage = 6
+
+        self.current_stage = stage
+        self.carrying_piece = False
+        self.waiting_verdict = False
+        self._set_geom_rgba(self.rfid_beam_id, [0.1, 0.7, 1.0, 0.0])
+        self._set_geom_rgba(self.cnc_laser_id, [0.2, 0.8, 1.0, 0.0])
+        self._set_geom_rgba(self.cnc_beacon_id, [0.2, 0.65, 0.95, 0.35])
+        self._set_geom_rgba(self.cam_beam_id, [0.60, 0.35, 0.95, 0.12])
+        if self.spindle_body_id >= 0:
+            self.model.body_pos[self.spindle_body_id] = [0.0, -0.055, 0.065]
+
+        if stage == 1:
+            if not preserve_cycle:
+                self.cycle_count += 1
+            if self.selected_model_mode == "W22":
+                self.active_model = "W22"
+            elif self.selected_model_mode == "W12":
+                self.active_model = "W12"
+            else:
+                self.active_model = "W22" if (self.cycle_count % 2 == 1) else "W12"
+
+            if self.active_model == "W22":
+                self.active_conveyor_name = "Esteira Esquerda (Exclusiva W22 - Carcaça)"
+                self.active_setup_name = "SETUP #W22 · Usinagem Carcaça Aletada"
+            else:
+                self.active_conveyor_name = "Esteira Direita (Exclusiva W12 - Flange)"
+                self.active_setup_name = "SETUP #W12 · Usinagem Flange Escalonada"
+
+            self.verdict_approved = None
+            self.indicated_destination = "Aguardando Inspeção Visual"
+            self._highlight_active_conveyor()
+            self._enter_subphase(10)
+        elif stage == 2:
+            self._highlight_active_conveyor()
+            self._enter_subphase(20)
+        elif stage == 3:
+            pick_pos = POS_ESTEIRA_ESQ_W22_PICK if self.active_model == "W22" else POS_ESTEIRA_DIR_W12_PICK
+            self.piece_pos = pick_pos.copy()
+            set_piece_pose(self.model, self.data, self.piece_pos, 0.0)
+            base_col = [0.10, 0.48, 0.86] if self.active_model == "W22" else [0.90, 0.55, 0.18]
+            self._set_active_piece_color(base_col)
+            self._enter_subphase(30)
+        elif stage == 4:
+            self.piece_pos = POS_CNC_MESA.copy()
+            set_piece_pose(self.model, self.data, self.piece_pos, 0.0)
+            base_col = [0.10, 0.48, 0.86] if self.active_model == "W22" else [0.90, 0.55, 0.18]
+            self._set_active_piece_color(base_col)
+            self._enter_subphase(40)
+        elif stage == 5:
+            self.piece_pos = POS_CNC_MESA.copy()
+            set_piece_pose(self.model, self.data, self.piece_pos, 0.0)
+            self._set_active_piece_color([0.70, 0.82, 0.96])
+            self._enter_subphase(50)
+        elif stage == 6:
+            self.piece_pos = POS_INSPECAO_CAM.copy()
+            set_piece_pose(self.model, self.data, self.piece_pos, 0.0)
+            self._set_active_piece_color([0.70, 0.82, 0.96])
+            self.verdict_approved = None
+            self._enter_subphase(60)
+        elif stage == 7:
+            self.piece_pos = POS_INSPECAO_CAM.copy()
+            set_piece_pose(self.model, self.data, self.piece_pos, 0.0)
+            self._enter_subphase(70)
+
+    def advance_next_stage(self):
+        """Avança para a próxima etapa, mas respeita a pausa obrigatória da Etapa 6."""
+        if self.current_stage == 6 and self.verdict_approved is None:
+            self.status_text = "⚠ ESCOLHA OBRIGATÓRIA: Clique em [✓ APROVAR] ou [✗ REPROVAR] para prosseguir!"
+            return
+        nxt = (self.current_stage % 7) + 1
+        self.jump_to_stage(nxt)
+
+    def _begin_grasp(self):
+        """Inicia o transporte contínuo capturando o offset exato entre a peça e a garra (sem saltos)."""
+        self.carrying_piece = True
+        if self.grip_site_id >= 0:
+            gpos = self.data.site_xpos[self.grip_site_id].copy()
+            self.grasp_offset = self.piece_pos - gpos
+        else:
+            self.grasp_offset = np.zeros(3)
+
+    def _begin_release(self, target_pos: np.ndarray):
+        """Inicia a deposição suave da peça no ponto exato da estação."""
+        self.carrying_piece = False
+        self.release_start_pos = self.piece_pos.copy()
+        self.release_target_pos = target_pos.copy()
+
+    def _record_stored_piece_visual(self, approved: bool):
+        """Atualiza os slots visuais permanentes no Palete (OK) ou na Lixeira/Refugo (NOK)."""
+        if approved:
+            total_ok = self.ok_count
+            slot_idx = (total_ok - 1) % len(self.ok_slot_ids)
+            gid = self.ok_slot_ids[slot_idx]
+            col = [0.15, 0.82, 0.45, 1.0] if self.active_model == "W22" else [0.28, 0.88, 0.35, 1.0]
+            self._set_geom_rgba(gid, col)
+        else:
+            total_nok = self.nok_count
+            slot_idx = (total_nok - 1) % len(self.nok_slot_ids)
+            gid = self.nok_slot_ids[slot_idx]
+            col = [0.92, 0.22, 0.22, 1.0] if self.active_model == "W22" else [0.95, 0.35, 0.18, 1.0]
+            self._set_geom_rgba(gid, col)
+
+    def _enter_subphase(self, sp: int):
+        self.sub_phase = sp
         self.phase_time = 0.0
         self.start_ctrl_deg = self._current_ctrl_deg()
 
-        if phase == 1:
-            self._ensure_ball_reachable()
-            j1, j2, j3 = self.sol_hover
-            self.target_ctrl_deg = np.array([j1, j2, j3, 32.0])
-            self.phase_duration = 0.90
-            self.status_text = f"Ciclo #{self.cycle_count} · 1/6 Aproximando por cima (garra aberta)"
-        elif phase == 2:
-            self._ensure_ball_reachable()
-            j1, j2, j3 = self.sol_grasp
-            self.target_ctrl_deg = np.array([j1, j2, j3, 32.0])
-            self.phase_duration = 0.75
-            self.status_text = f"Ciclo #{self.cycle_count} · 2/6 Descendo até a bolinha"
-        elif phase == 3:
-            j1, j2, j3 = self.sol_grasp
-            self.target_ctrl_deg = np.array([j1, j2, j3, 1.0])
-            self.phase_duration = 0.65
-            self.status_text = f"Ciclo #{self.cycle_count} · 3/6 Fechando a garra (pegando bolinha)"
-        elif phase == 4:
-            j1 = self.sol_grasp[0]
-            self.target_ctrl_deg = np.array([j1, -15.0, 10.0, 1.0])
-            self.phase_duration = 0.95
-            self.status_text = f"Ciclo #{self.cycle_count} · 4/6 Levantando a bolinha"
-        elif phase == 5:
-            self.target_ctrl_deg = np.array([self.drop_j1, -45.0, 22.0, 1.0])
-            self.phase_duration = 1.05
-            self.status_text = f"Ciclo #{self.cycle_count} · 5/6 Levando para zona ({self.drop_j1:+.0f}°)"
-        elif phase == 6:
-            self.target_ctrl_deg = np.array([self.drop_j1, -45.0, 22.0, 32.0])
+        is_w22 = (self.active_model == "W22")
+        ik_pick_h = self.ik_w22_hover if is_w22 else self.ik_w12_hover
+        ik_pick_g = self.ik_w22_grasp if is_w22 else self.ik_w12_grasp
+        start_pos = POS_ESTEIRA_ESQ_W22_START if is_w22 else POS_ESTEIRA_DIR_W12_START
+        pick_pos  = POS_ESTEIRA_ESQ_W22_PICK  if is_w22 else POS_ESTEIRA_DIR_W12_PICK
+        peca_desc = "Carcaça W22" if is_w22 else "Peça W12"
+        est_curta = "Esteira Esquerda (W22)" if is_w22 else "Esteira Direita (W12)"
+
+        # ==================== ETAPA 1: IDENTIFICAR (LEITOR RFID ÚNICO) ====================
+        if sp == 10:
+            self.current_stage = 1
+            self.carrying_piece = False
+            self.active_equipment = "Leitor RFID Único"
+            self.indicated_destination = "Centro de Usinagem CNC"
+            self.piece_pos = start_pos.copy()
+            set_piece_pose(self.model, self.data, self.piece_pos, 0.0)
+            base_col = [0.10, 0.48, 0.86] if is_w22 else [0.90, 0.55, 0.18]
+            self._set_active_piece_color(base_col)
+            self._set_geom_rgba(self.rfid_beam_id, [0.10, 0.80, 1.00, 0.70])
+            self.target_ctrl_deg = np.array([ik_pick_h[0], -25.0, 15.0, 34.0])
+            self.phase_duration = 1.00
+            self.status_text = f"[1/7 RFID] Leitor RFID detectou {peca_desc} -> Carregando {self.active_setup_name}"
+
+        # ==================== ETAPA 2: ALIMENTAR (ESTEIRA EXCLUSIVA W22 OU W12) ====================
+        elif sp == 20:
+            self.current_stage = 2
+            self.carrying_piece = False
+            self.active_equipment = est_curta
+            self._set_geom_rgba(self.rfid_beam_id, [0.10, 0.80, 1.00, 0.20])
+            self.target_ctrl_deg = np.array([ik_pick_h[0], ik_pick_h[1], ik_pick_h[2], 34.0])
+            self.phase_duration = 1.15
+            self.status_text = f"[2/7 ALIMENTAR] {est_curta} transportando {peca_desc} até o ponto de coleta..."
+
+        # ==================== ETAPA 3: CARREGAR CNC (ROBÔ COLETA -> CNC) ====================
+        elif sp == 30:
+            self.current_stage = 3
+            self.active_equipment = "Robô Manipulador 4-DOF"
+            self._set_geom_rgba(self.rfid_beam_id, [0.10, 0.80, 1.00, 0.0])
+            self.piece_pos = pick_pos.copy()
+            set_piece_pose(self.model, self.data, self.piece_pos, 0.0)
+            self.target_ctrl_deg = np.array([ik_pick_g[0], ik_pick_g[1], ik_pick_g[2], 34.0])
+            self.phase_duration = 0.70
+            self.status_text = f"[3/7 CARREGAR CNC] Robô aproximando da {est_curta}..."
+        elif sp == 31:
+            self.target_ctrl_deg = np.array([ik_pick_g[0], ik_pick_g[1], ik_pick_g[2], 1.5])
             self.phase_duration = 0.50
-            self.status_text = f"Ciclo #{self.cycle_count} · 6/6 Soltando a bolinha no chão!"
-        elif phase == 7:
-            self.target_ctrl_deg = np.array([self.drop_j1, -30.0, 15.0, 32.0])
+            self.status_text = f"[3/7 CARREGAR CNC] Fechando garra na {peca_desc}..."
+        elif sp == 32:
+            self._begin_grasp()
+            self.target_ctrl_deg = np.array([ik_pick_h[0], -22.0, 12.0, 1.5])
             self.phase_duration = 0.65
-            self.status_text = f"Ciclo #{self.cycle_count} · Bolinha quicando no chão (próximo ciclo...)"
+            self.status_text = f"[3/7 CARREGAR CNC] Erguendo {peca_desc} da {est_curta}..."
+        elif sp == 33:
+            self.target_ctrl_deg = np.array([self.ik_cnc_hover[0], -22.0, 12.0, 1.5])
+            self.phase_duration = 0.85
+            self.status_text = f"[3/7 CARREGAR CNC] Deslocando {peca_desc} para o Centro de Usinagem CNC..."
+        elif sp == 34:
+            self.target_ctrl_deg = np.array([self.ik_cnc_grasp[0], self.ik_cnc_grasp[1], self.ik_cnc_grasp[2], 1.5])
+            self.phase_duration = 0.70
+            self.status_text = f"[3/7 CARREGAR CNC] Depositando {peca_desc} na mesa do CNC..."
+        elif sp == 35:
+            self._begin_release(POS_CNC_MESA)
+            self.target_ctrl_deg = np.array([self.ik_cnc_hover[0], -20.0, 10.0, 34.0])
+            self.phase_duration = 0.65
+            self.status_text = f"[3/7 CARREGAR CNC] {peca_desc} posicionada no CNC; robô recuando..."
+
+        # ==================== ETAPA 4: USINAR (MÁQUINA CNC) ====================
+        elif sp == 40:
+            self.current_stage = 4
+            self.carrying_piece = False
+            self.active_equipment = "Centro de Usinagem CNC"
+            self.indicated_destination = "Estação de Visão Computacional"
+            self.piece_pos = POS_CNC_MESA.copy()
+            set_piece_pose(self.model, self.data, self.piece_pos, 0.0)
+            self._set_geom_rgba(self.cnc_beacon_id, [0.10, 0.90, 1.00, 0.95])
+            self._set_geom_rgba(self.cnc_laser_id, [0.20, 0.85, 1.00, 0.55])
+            self.target_ctrl_deg = np.array([0.0, -15.0, 8.0, 18.0])
+            self.phase_duration = 1.55
+            self.status_text = f"[4/7 USINAR] CNC executando {self.active_setup_name}..."
+
+        # ==================== ETAPA 5: LEVAR À INSPEÇÃO (CNC -> VISÃO) ====================
+        elif sp == 50:
+            self.current_stage = 5
+            self.active_equipment = "Robô Manipulador 4-DOF"
+            self._set_geom_rgba(self.cnc_beacon_id, [0.20, 0.65, 0.95, 0.35])
+            self._set_geom_rgba(self.cnc_laser_id, [0.20, 0.85, 1.00, 0.0])
+            if self.spindle_body_id >= 0:
+                self.model.body_pos[self.spindle_body_id] = [0.0, -0.055, 0.065]
+            self._set_active_piece_color([0.70, 0.82, 0.96])
+            self.target_ctrl_deg = np.array([self.ik_cnc_grasp[0], self.ik_cnc_grasp[1], self.ik_cnc_grasp[2], 34.0])
+            self.phase_duration = 0.70
+            self.status_text = f"[5/7 INSPEÇÃO] Robô entrando no CNC para retirar {peca_desc} usinada..."
+        elif sp == 51:
+            self.target_ctrl_deg = np.array([self.ik_cnc_grasp[0], self.ik_cnc_grasp[1], self.ik_cnc_grasp[2], 1.5])
+            self.phase_duration = 0.50
+            self.status_text = f"[5/7 INSPEÇÃO] Fechando garra na {peca_desc} usinada..."
+        elif sp == 52:
+            self._begin_grasp()
+            self.target_ctrl_deg = np.array([self.ik_cnc_hover[0], -22.0, 12.0, 1.5])
+            self.phase_duration = 0.60
+            self.status_text = f"[5/7 INSPEÇÃO] Retirando {peca_desc} do CNC..."
+        elif sp == 53:
+            self.target_ctrl_deg = np.array([self.ik_cam_hover[0], -22.0, 12.0, 1.5])
+            self.phase_duration = 0.85
+            self.status_text = f"[5/7 INSPEÇÃO] Transportando {peca_desc} para a Estação de Visão..."
+        elif sp == 54:
+            self.target_ctrl_deg = np.array([self.ik_cam_grasp[0], self.ik_cam_grasp[1], self.ik_cam_grasp[2], 1.5])
+            self.phase_duration = 0.70
+            self.status_text = f"[5/7 INSPEÇÃO] Depositando {peca_desc} sob a câmera de inspeção..."
+        elif sp == 55:
+            self._begin_release(POS_INSPECAO_CAM)
+            self.target_ctrl_deg = np.array([self.ik_cam_hover[0], -18.0, 8.0, 34.0])
+            self.phase_duration = 0.65
+            self.status_text = f"[5/7 INSPEÇÃO] {peca_desc} posicionada na Visão Computacional"
+
+        # ==================== ETAPA 6: ANALISAR E PAUSAR PARA VEREDITO MANUAL ====================
+        elif sp == 60:
+            self.current_stage = 6
+            self.carrying_piece = False
+            self.active_equipment = "Visão Computacional (ESP32-CAM)"
+            self.indicated_destination = "AGUARDANDO ESCOLHA (Palete ou Refugo)"
+            self.piece_pos = POS_INSPECAO_CAM.copy()
+            set_piece_pose(self.model, self.data, self.piece_pos, 0.0)
+            self._set_geom_rgba(self.cam_beam_id, [0.65, 0.35, 1.00, 0.62])
+            self.target_ctrl_deg = np.array([self.ik_cam_hover[0], -18.0, 8.0, 34.0])
+            self.phase_duration = 1.00
+            self.status_text = f"[6/7 VISÃO] Escaneando {peca_desc} na câmera de inspeção..."
+        elif sp == 61:
+            # PAUSA OBRIGATÓRIA: O fluxo aguarda a escolha manual "Aprovar" ou "Reprovar"
+            self.current_stage = 6
+            self.waiting_verdict = True
+            self.active_equipment = "Visão Computacional (Aguardando Operador)"
+            self.indicated_destination = "Escolha [APROVAR -> Palete] ou [REPROVAR -> Refugo]"
+            self.target_ctrl_deg = np.array([self.ik_cam_hover[0], -18.0, 8.0, 34.0])
+            self.phase_duration = 0.50
+            self.status_text = f"⏸ INSPEÇÃO CONCLUÍDA ({peca_desc}): Escolha [✓ APROVAR] ou [✗ REPROVAR] no painel (ou teclas A / X)"
+
+        # ==================== ETAPA 7: SEPARAR (TRANSPORTE PÓS-DECISÃO MANUAL) ====================
+        elif sp == 70:
+            self.current_stage = 7
+            self.waiting_verdict = False
+            self.active_equipment = "Robô Manipulador 4-DOF"
+            self.target_ctrl_deg = np.array([self.ik_cam_grasp[0], self.ik_cam_grasp[1], self.ik_cam_grasp[2], 34.0])
+            self.phase_duration = 0.65
+            veredito_txt = "APROVADA" if self.verdict_approved else "REPROVADA"
+            self.status_text = f"[7/7 SEPARAR] Descendo para coletar {peca_desc} ({veredito_txt})..."
+        elif sp == 71:
+            self.target_ctrl_deg = np.array([self.ik_cam_grasp[0], self.ik_cam_grasp[1], self.ik_cam_grasp[2], 1.5])
+            self.phase_duration = 0.45
+            self.status_text = f"[7/7 SEPARAR] Garra fechada na {peca_desc}..."
+        elif sp == 72:
+            self._begin_grasp()
+            self._set_geom_rgba(self.cam_beam_id, [0.60, 0.35, 0.95, 0.12])
+            self.target_ctrl_deg = np.array([self.ik_cam_hover[0], -22.0, 12.0, 1.5])
+            self.phase_duration = 0.60
+            self.status_text = f"[7/7 SEPARAR] Erguendo {peca_desc} da estação de inspeção..."
+        elif sp == 73:
+            dest_ik = self.ik_ok_hover if self.verdict_approved else self.ik_nok_hover
+            dest_nome = "PALETE (Peças Boas)" if self.verdict_approved else "LIXEIRA / REFUGO (Ao lado do Palete)"
+            self.target_ctrl_deg = np.array([dest_ik[0], -24.0, 14.0, 1.5])
+            self.phase_duration = 1.10
+            self.status_text = f"[7/7 SEPARAR] Transportando {peca_desc} para {dest_nome}..."
+        elif sp == 74:
+            dest_drop = self.ik_ok_drop if self.verdict_approved else self.ik_nok_drop
+            self.target_ctrl_deg = np.array([dest_drop[0], dest_drop[1], dest_drop[2], 1.5])
+            self.phase_duration = 0.65
+            self.status_text = f"[7/7 SEPARAR] Posicionando {peca_desc} no destino..."
+        elif sp == 75:
+            dest_pos = POS_PALLET_OK if self.verdict_approved else POS_CACAMBA_NOK
+            self._begin_release(dest_pos)
+            if self.verdict_approved:
+                self.stats[self.active_model]["palete"] += 1
+                self.active_equipment = "Palete de Peças Boas"
+            else:
+                self.stats[self.active_model]["refugo"] += 1
+                self.active_equipment = "Lixeira / Container de Refugo"
+            self._record_stored_piece_visual(bool(self.verdict_approved))
+            dest_drop = self.ik_ok_drop if self.verdict_approved else self.ik_nok_drop
+            self.target_ctrl_deg = np.array([dest_drop[0], -26.0, 14.0, 34.0])
+            self.phase_duration = 0.85
+            res_msg = "Palete (Aprovada)" if self.verdict_approved else "Lixeira/Refugo (Reprovada)"
+            self.status_text = f"[7/7 CONCLUÍDO] {peca_desc} entregue em {res_msg}! Iniciando próximo ciclo..."
 
     def step(self, dt: float) -> np.ndarray:
-        if self.phase_idx == 0:
+        if self.sub_phase == 0:
             self.start()
+
+        # Se estiver na sub-fase 61 (pausa obrigatória aguardando escolha manual Aprovar/Reprovar):
+        if self.sub_phase == 61 and self.waiting_verdict:
+            set_piece_pose(self.model, self.data, POS_INSPECAO_CAM, 0.0)
+            pulse = 0.45 + 0.25 * math.sin(time.time() * 6.0)
+            self._set_geom_rgba(self.cam_beam_id, [0.95, 0.65, 0.15, pulse])
+            return self.target_ctrl_deg.copy()
 
         self.phase_time += dt
         u = min(1.0, self.phase_time / max(1e-4, self.phase_duration))
         alpha = 0.5 * (1.0 - math.cos(math.pi * u))
         cmd_deg = self.start_ctrl_deg + alpha * (self.target_ctrl_deg - self.start_ctrl_deg)
 
-        if u >= 1.0:
-            if self.phase_idx < 7:
-                self._enter_phase(self.phase_idx + 1)
+        is_w22 = (self.active_model == "W22")
+
+        # Etapa 2: Esteira exclusiva deslizando a peça suavemente até o ponto de coleta
+        if self.sub_phase == 20:
+            p0 = POS_ESTEIRA_ESQ_W22_START if is_w22 else POS_ESTEIRA_DIR_W12_START
+            p1 = POS_ESTEIRA_ESQ_W22_PICK  if is_w22 else POS_ESTEIRA_DIR_W12_PICK
+            self.piece_pos = p0 + alpha * (p1 - p0)
+            set_piece_pose(self.model, self.data, self.piece_pos, 0.0)
+
+        # Etapa 4: Cabeçote do CNC descendo e usinando a peça
+        elif self.sub_phase == 40:
+            self.piece_pos = POS_CNC_MESA.copy()
+            set_piece_pose(self.model, self.data, self.piece_pos, 0.0)
+            if self.spindle_body_id >= 0:
+                dz = -0.018 * math.sin(math.pi * u)
+                dx_vib = 0.002 * math.sin(28.0 * u)
+                self.model.body_pos[self.spindle_body_id] = [dx_vib, -0.055, 0.065 + dz]
+            base_c = np.array([0.10, 0.48, 0.86]) if is_w22 else np.array([0.90, 0.55, 0.18])
+            mach_c = np.array([0.70, 0.82, 0.96])
+            cur_c = base_c + u * (mach_c - base_c)
+            self._set_active_piece_color(cur_c)
+
+        # Transporte suave preso à garra (sem saltos nem troca de objeto)
+        if self.carrying_piece and self.grip_site_id >= 0:
+            gpos = self.data.site_xpos[self.grip_site_id].copy()
+            if self.sub_phase in (32, 52, 72):
+                blend = 1.0 - alpha
+                self.piece_pos = gpos + blend * self.grasp_offset
             else:
-                self._prepare_next_cycle()
+                self.piece_pos = gpos.copy()
+            self.piece_yaw = math.radians(cmd_deg[0])
+            set_piece_pose(self.model, self.data, self.piece_pos, self.piece_yaw)
+        elif self.sub_phase in (35, 55, 75):
+            # Deposição suave na estação sem salto
+            self.piece_pos = self.release_start_pos + alpha * (self.release_target_pos - self.release_start_pos)
+            set_piece_pose(self.model, self.data, self.piece_pos, 0.0)
+
+        if u >= 1.0:
+            transitions = {
+                10: 20,
+                20: 30,
+                30: 31, 31: 32, 32: 33, 33: 34, 34: 35, 35: 40,
+                40: 50,
+                50: 51, 51: 52, 52: 53, 53: 54, 54: 55, 55: 60,
+                60: 61,
+                70: 71, 71: 72, 72: 73, 73: 74, 74: 75,
+            }
+            if self.sub_phase in transitions:
+                self._enter_subphase(transitions[self.sub_phase])
+            elif self.sub_phase == 75:
+                self.jump_to_stage(1)
 
         return cmd_deg
 
 
 class SimuladorState:
-    """Estado compartilhado entre o loop físico MuJoCo, ponte Serial ESP32 e painel GUI."""
+    """Estado compartilhado da simulação visual da Célula CNC."""
 
     def __init__(self, model: mujoco.MjModel, data: mujoco.MjData, start_desafio: bool = False, serial_port: str = ""):
         self.model = model
         self.data = data
         self.ball_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "bolinha")
         self.auto_loop = start_desafio
-        self.max_deg_per_sec = 42.0
+        self.max_deg_per_sec = 48.0
         self.pwm_freq_hz = PCA9685_FREQ_HZ
-        # Começa na Pose Zero exata do view_mockup.py: [0°, 0°, 0°, 0°] (todos os servos em 1500 us / tick 307)
         self.manual_target_deg = np.array([0.0, 0.0, 0.0, 0.0], dtype=float)
         self.smoothed_deg = self.manual_target_deg.copy()
         self.last_written_ctrl = np.radians(self.smoothed_deg)
         self.data.ctrl[:4] = self.last_written_ctrl.copy()
-        self.loop_ctrl = PickAndDropLoopController(model, data)
-        self.esp32 = ESP32SerialBridge(port=serial_port)
-        if start_desafio:
-            self.loop_ctrl.start()
+        self.loop_ctrl = CelulaCNCFlowController(model, data)
+        self.esp32 = VirtualControllerBridge(port=serial_port)
+        self.loop_ctrl.start()
         self.running = True
         self.gui_dirty = True
 
@@ -456,32 +736,41 @@ class SimuladorState:
         if self.auto_loop == auto_loop:
             return
         self.auto_loop = auto_loop
-        if auto_loop:
-            self.loop_ctrl.start()
-        else:
+        if not auto_loop:
             cur_deg = np.degrees(self.data.ctrl[:4].copy())
             self.manual_target_deg[:] = cur_deg
             self.smoothed_deg[:] = cur_deg
-            self.gui_dirty = True
+        self.gui_dirty = True
+
+    def next_flow_stage(self):
+        if not self.auto_loop:
+            self.auto_loop = True
+        self.loop_ctrl.advance_next_stage()
+        self.gui_dirty = True
+
+    def approve_inspected_piece(self):
+        if not self.auto_loop:
+            self.auto_loop = True
+        self.loop_ctrl.submit_verdict(True)
+        self.gui_dirty = True
+
+    def reject_inspected_piece(self):
+        if not self.auto_loop:
+            self.auto_loop = True
+        self.loop_ctrl.submit_verdict(False)
+        self.gui_dirty = True
 
     def move_to_ball_ik(self):
-        """Posiciona os alvos manuais logo acima da bolinha usando Cinemática Inversa."""
         self.set_mode(False)
         bx, by, _ = self.data.xpos[self.ball_id]
-        sol = solve_ik_3d(bx, by, 0.0415)
-        if sol is None:
-            reset_ball(self.model, self.data)
-            bx, by, _ = self.data.xpos[self.ball_id]
-            sol = solve_ik_3d(bx, by, 0.0415)
+        sol = solve_ik_3d(bx, by, 0.0442)
         if sol is not None:
             self.manual_target_deg[:] = [sol[0], sol[1], sol[2], 30.0]
             self.gui_dirty = True
 
     def reset_zero_mockup(self):
-        """Coloca todas as 4 juntas exatamente em 0.0° (1500 us / tick 307) = Pose do view_mockup.py."""
         self.set_mode(False)
         self.manual_target_deg[:] = [0.0, 0.0, 0.0, 0.0]
-        self.esp32.send_command("ZERO")
         self.gui_dirty = True
 
     def step_controller(self, dt: float):
@@ -502,8 +791,6 @@ class SimuladorState:
                 self.gui_dirty = True
 
             clamped_target = np.array(clamp_safe_workspace(*self.manual_target_deg), dtype=float)
-            if np.any(np.abs(clamped_target - self.manual_target_deg) > 1e-3):
-                self.gui_dirty = True
             self.manual_target_deg[:] = clamped_target
 
             max_step = self.max_deg_per_sec * dt
@@ -514,23 +801,19 @@ class SimuladorState:
                 else:
                     self.smoothed_deg[i] += math.copysign(max_step, err)
 
-            # Garante também na trajetória suavizada a proteção acoplada J3 >= j3_min_safe_for_j2(J2)
             self.smoothed_deg[:] = clamp_safe_workspace(*self.smoothed_deg)
             self.last_written_ctrl = np.radians(self.smoothed_deg)
             self.data.ctrl[:4] = self.last_written_ctrl
 
-        # Envia os ângulos atuais (em graus, já limitados contra colisão) para o ESP32 via Serial/Wokwi
-        self.esp32.stream_joints_deg(self.smoothed_deg)
-
 
 def create_tk_panel(state: SimuladorState):
-    """Cria a interface SCHUTZ CONTROLS no estilo cockpit hardware MSI Afterburner."""
+    """Cria o Painel Didático da Célula CNC com Seleção W12/W22, Aprovação Manual e Contadores Detalhados."""
     import tkinter as tk
     from collections import deque
 
-    W, H = 780, 500
+    W, H = 780, 660
     root = tk.Tk()
-    root.title("SCHUTZ CONTROLS // 4-DOF SERVO COCKPIT")
+    root.title("CÉLULA CNC DIDÁTICA // CONTROLE DE PROCESSO W12 & W22")
     root.geometry(f"{W}x{H}")
     root.configure(bg="#0b0d10")
     root.resizable(False, False)
@@ -538,44 +821,37 @@ def create_tk_panel(state: SimuladorState):
     cv = tk.Canvas(root, width=W, height=H, bg="#0b0d10", highlightthickness=0, bd=0)
     cv.pack(fill="both", expand=True)
 
-    # Histórico para o gráfico inferior estilo Rivatuner (últimas 120 amostras dos 4 pulsos em us)
     hist_len = 120
     pulse_history = [deque([1500.0] * hist_len, maxlen=hist_len) for _ in range(4)]
 
-    # ==================== CHASSIS METÁLICO E MOLDURAS (ESTILO AFTERBURNER) ====================
-    # Moldura externa chanfrada (bevel metálico)
+    # ==================== CHASSIS SUPERIOR ====================
     cv.create_polygon(
         18, 18, 250, 18, 270, 6, 510, 6, 530, 18, W - 18, 18,
         W - 6, 30, W - 6, 336, W - 18, 348, 18, 348, 6, 336, 6, 30,
         fill="#1e222a", outline="#4b5563", width=2
     )
-    # Painel interno escuro escovado
     cv.create_polygon(
         24, 26, 252, 26, 272, 12, 508, 12, 528, 26, W - 24, 26,
         W - 14, 36, W - 14, 330, W - 24, 340, 24, 340, 14, 330, 14, 36,
         fill="#13161c", outline="#2d333f", width=1
     )
 
-    # Placa superior central chanfrada: SCHUTZ / C O N T R O L S
     cv.create_polygon(
         248, 6, 532, 6, 512, 50, 268, 50,
         fill="#222630", outline="#64748b", width=2
     )
-    cv.create_line(276, 47, 504, 47, fill="#ef4444", width=2)
-    cv.create_text(W // 2, 20, text="S C H U T Z", font=("Segoe UI", 13, "bold italic"), fill="#f8fafc")
-    cv.create_text(W // 2, 37, text="C  O  N  T  R  O  L  S", font=("Consolas", 8, "bold"), fill="#94a3b8")
+    cv.create_line(276, 47, 504, 47, fill="#38bdf8", width=2)
+    cv.create_text(W // 2, 20, text="C É L U L A   C N C", font=("Segoe UI", 12, "bold italic"), fill="#f8fafc")
+    cv.create_text(W // 2, 37, text="D E M O N S T R A Ç Ã O   D I D Á T I C A", font=("Consolas", 8, "bold"), fill="#94a3b8")
 
-    # Coluna central rebaixada para os sliders
     cv.create_rectangle(274, 56, 506, 332, fill="#0f1217", outline="#262b36", width=1)
 
-    # ==================== MEDIDORES RADIAIS DUPLOS (ESQUERDA E DIREITA) ====================
+    # ==================== MEDIDORES RADIAIS DUPLOS ====================
     def draw_static_dial(cx, cy, r, top_tag, bot_tag):
-        # Anel metálico externo
         cv.create_oval(cx - r - 8, cy - r - 8, cx + r + 8, cy + r + 8, fill="#262b35", outline="#525b6c", width=2)
         cv.create_oval(cx - r, cy - r, cx + r, cy + r, fill="#0c0e12", outline="#333a48", width=2)
         cv.create_oval(cx - r + 18, cy - r + 18, cx + r - 18, cy + r - 18, outline="#1e2430", width=1)
 
-        # Marcações de escala (-90° a +90° mapeados em arco de 210° a -30°)
         for deg in range(-90, 91, 6):
             ang_rad = math.radians(90.0 - deg * (120.0 / 90.0))
             ca, sa = math.cos(ang_rad), math.sin(ang_rad)
@@ -596,12 +872,10 @@ def create_tk_panel(state: SimuladorState):
                     font=("Consolas", 7, "bold"), fill="#94a3b8"
                 )
 
-        # Divisórias internas estilo Afterburner
         cv.create_line(cx - r + 24, cy, cx + r - 24, cy, fill="#262c38", width=1)
         cv.create_line(cx - r + 32, cy - 32, cx + r - 32, cy - 32, fill="#1c212b", width=1)
         cv.create_line(cx - r + 32, cy + 32, cx + r - 32, cy + 32, fill="#1c212b", width=1)
 
-        # Rótulos fixos
         cv.create_rectangle(cx - 42, cy - 66, cx + 42, cy - 48, fill="#171b22", outline="#2e3646")
         cv.create_text(cx, cy - 57, text=top_tag, font=("Segoe UI", 7, "bold"), fill="#94a3b8")
 
@@ -613,7 +887,6 @@ def create_tk_panel(state: SimuladorState):
     draw_static_dial(LCX, LCY, DR, "J1 BASE", "J2 SHOULDER")
     draw_static_dial(RCX, RCY, DR, "J3 ELBOW", "J4 GRIPPER")
 
-    # Elementos dinâmicos dos medidores (ponteiros no aro e leituras digitais)
     l_top_deg = cv.create_text(LCX - 8, LCY - 15, text="+0.0°", font=("Consolas", 15, "bold"), fill="#f8fafc")
     l_top_us = cv.create_text(LCX + 46, LCY - 12, text="1500us", font=("Consolas", 8), fill="#ef4444")
     l_bot_deg = cv.create_text(LCX - 8, LCY + 16, text="+0.0°", font=("Consolas", 15, "bold"), fill="#f8fafc")
@@ -638,7 +911,7 @@ def create_tk_panel(state: SimuladorState):
         b2_x, b2_y = cx + (r - 2) * ca - 4.5 * pa, cy - (r - 2) * sa + 4.5 * psa
         cv.coords(poly_id, tip_x, tip_y, b1_x, b1_y, b2_x, b2_y)
 
-    # ==================== COLUNA CENTRAL: 5 SLIDERS SEGMENTADOS + 3 BOTÕES TÁTICOS ====================
+    # ==================== COLUNA CENTRAL: 5 SLIDERS + CONTROLES DE CICLO ====================
     slider_defs = [
         ("J1 BASE (Z)", J1_MIN_DEG, J1_MAX_DEG, "#ef4444"),
         ("J2 SHOULDER (X)", J2_MIN_DEG, J2_MAX_DEG, "#38bdf8"),
@@ -656,7 +929,6 @@ def create_tk_panel(state: SimuladorState):
         cv.create_text(SX0, sy - 11, text=label, anchor="w", font=("Segoe UI", 8, "bold"), fill="#cbd5e1")
         val_id = cv.create_text(SX1, sy - 11, text="+0.0°", anchor="e", font=("Consolas", 8, "bold"), fill=accent)
 
-        # Trilho escuro e marcas segmentadas estilo Afterburner
         cv.create_rectangle(SX0, sy, SX1, sy + 10, fill="#090b0e", outline="#272c37")
         for tx in range(SX0 + 4, SX1 - 2, 6):
             cv.create_line(tx, sy + 2, tx, sy + 8, fill="#1e232d", width=1)
@@ -680,11 +952,10 @@ def create_tk_panel(state: SimuladorState):
         else:
             state.max_deg_per_sec = round(val)
 
-    # Botões táticos inferiores da coluna central (ZERO | AUTO LOOP | IK TARGET)
     btn_defs = [
-        ("ZERO", 286, 294, 350, 322, state.reset_zero_mockup),
-        ("AUTO LOOP", 356, 294, 424, 322, lambda: state.set_mode(not state.auto_loop)),
-        ("IK TARGET", 430, 294, 494, 322, state.move_to_ball_ik),
+        ("REINICIAR", 282, 294, 348, 322, lambda: state.loop_ctrl.jump_to_stage(1)),
+        ("INICIAR",   354, 294, 428, 322, lambda: state.set_mode(not state.auto_loop)),
+        ("AVANÇAR >", 434, 294, 498, 322, state.next_flow_stage),
     ]
     canvas_btns = []
     for btxt, bx0, by0, bx1, by1, bcmd in btn_defs:
@@ -692,47 +963,91 @@ def create_tk_panel(state: SimuladorState):
         tid = cv.create_text((bx0 + bx1) // 2, (by0 + by1) // 2, text=btxt, font=("Segoe UI", 8, "bold"), fill="#e2e8f0")
         canvas_btns.append((rid, tid, bx0, by0, bx1, by1, bcmd))
 
-    # ==================== BARRA DE HARDWARE & GRÁFICO DE TELEMETRIA (PARTE INFERIOR) ====================
-    # Faixa de status de hardware (estilo "Graphics Card / Driver Version" do Afterburner)
+    # ==================== PAINEL DO FLUXOGRAMA DE 7 ETAPAS + DECISÃO MANUAL ====================
+    cv.create_rectangle(14, 354, W - 14, 520, fill="#11151c", outline="#2e3646", width=1)
+
+    active_info_id = cv.create_text(
+        24, 368, text="ESTEIRA ATIVA: Esteira Esquerda (W22)  |  EQUIPAMENTO: Leitor RFID Único",
+        anchor="w", font=("Segoe UI", 8, "bold"), fill="#38bdf8"
+    )
+    dest_info_id = cv.create_text(
+        W - 24, 368, text="DESTINO: Aguardando Inspeção",
+        anchor="e", font=("Consolas", 8, "bold"), fill="#facc15"
+    )
+
+    stage_boxes = []
+    bw = 102
+    gap = 5
+    x_start = 20
+    for idx, (st_num, st_title, st_desc, st_col) in enumerate(CelulaCNCFlowController.FLOW_STAGES):
+        bx0 = x_start + idx * (bw + gap)
+        bx1 = bx0 + bw
+        by0, by1 = 384, 426
+        rect_id = cv.create_rectangle(bx0, by0, bx1, by1, fill="#181d26", outline="#334155", width=1.5)
+        title_id = cv.create_text((bx0 + bx1) // 2, by0 + 13, text=st_title, font=("Segoe UI", 7, "bold"), fill="#94a3b8")
+        sub_id = cv.create_text((bx0 + bx1) // 2, by0 + 29, text=f"Etapa {st_num}/7", font=("Consolas", 7), fill="#64748b")
+        stage_boxes.append((st_num, rect_id, title_id, sub_id, st_col, bx0, by0, bx1, by1))
+
+        def make_jump(s=st_num):
+            def _cmd():
+                state.auto_loop = True
+                state.loop_ctrl.jump_to_stage(s)
+                state.gui_dirty = True
+            return _cmd
+
+        canvas_btns.append((rect_id, title_id, bx0, by0, bx1, by1, make_jump()))
+
+    live_step_desc_id = cv.create_text(
+        24, 442, text="Pronto.",
+        anchor="w", font=("Consolas", 8, "bold"), fill="#e2e8f0"
+    )
+
+    # Barra de Ações Didáticas: Seleção de Modelo (W22 Esq / W12 Dir) + Veredito Manual Obrigatório (Aprovar / Reprovar)
+    w22_btn_rect = cv.create_rectangle(22, 458, 152, 484, fill="#172554", outline="#3b82f6", width=1.5)
+    w22_btn_txt  = cv.create_text(87, 471, text="PEÇA W22 (Est. Esq.)", font=("Segoe UI", 7, "bold"), fill="#93c5fd")
+    canvas_btns.append((w22_btn_rect, w22_btn_txt, 22, 458, 152, 484, lambda: state.loop_ctrl.select_specific_model("W22")))
+
+    w12_btn_rect = cv.create_rectangle(158, 458, 288, 484, fill="#3b2110", outline="#f59e0b", width=1.5)
+    w12_btn_txt  = cv.create_text(223, 471, text="PEÇA W12 (Est. Dir.)", font=("Segoe UI", 7, "bold"), fill="#fcd34d")
+    canvas_btns.append((w12_btn_rect, w12_btn_txt, 158, 458, 288, 484, lambda: state.loop_ctrl.select_specific_model("W12")))
+
+    auto_mod_rect = cv.create_rectangle(294, 458, 392, 484, fill="#1e293b", outline="#475569", width=1.5)
+    auto_mod_txt  = cv.create_text(343, 471, text="MODO: AUTO", font=("Segoe UI", 7, "bold"), fill="#e2e8f0")
+    canvas_btns.append((auto_mod_rect, auto_mod_txt, 294, 458, 392, 484, state.loop_ctrl.cycle_model_selector))
+
+    # Botões explícitos de Decisão da Inspeção Visual: [✓ APROVAR -> PALETE] e [✗ REPROVAR -> REFUGO]
+    approve_rect = cv.create_rectangle(412, 456, 582, 486, fill="#064e3b", outline="#10b981", width=2)
+    approve_txt  = cv.create_text(497, 471, text="✓ APROVAR (PALETE)", font=("Segoe UI", 8, "bold"), fill="#ecfdf5")
+    canvas_btns.append((approve_rect, approve_txt, 412, 456, 582, 486, state.approve_inspected_piece))
+
+    reject_rect = cv.create_rectangle(590, 456, 758, 486, fill="#7f1d1d", outline="#ef4444", width=2)
+    reject_txt  = cv.create_text(674, 471, text="✗ REPROVAR (REFUGO)", font=("Segoe UI", 8, "bold"), fill="#fef2f2")
+    canvas_btns.append((reject_rect, reject_txt, 590, 456, 758, 486, state.reject_inspected_piece))
+
+    # Contadores separados por modelo (W12 / W22) e por destino (Palete / Refugo)
+    counters_w22_id = cv.create_text(
+        24, 504, text="W22 (Carcaça · Est. Esquerda) -> Palete: 0 | Refugo: 0",
+        anchor="w", font=("Consolas", 8, "bold"), fill="#60a5fa"
+    )
+    counters_w12_id = cv.create_text(
+        W - 24, 504, text="W12 (Flange · Est. Direita) -> Palete: 0 | Refugo: 0",
+        anchor="e", font=("Consolas", 8, "bold"), fill="#fbbf24"
+    )
+
+    # ==================== BARRA DE STATUS E TELEMETRIA PWM ====================
     cv.create_polygon(
-        24, 354, W - 24, 354, W - 14, 364, W - 14, 386, 14, 386, 14, 364,
+        24, 526, W - 24, 526, W - 14, 536, W - 14, 556, 14, 556, 14, 536,
         fill="#161a22", outline="#333a48", width=1
     )
-    cv.create_text(28, 370, text="PORT:", anchor="w", font=("Consolas", 8, "bold"), fill="#94a3b8")
-
-    port_var = tk.StringVar(value="wokwi" if not state.esp32.port or "4000" in state.esp32.port else state.esp32.port)
-    port_entry = tk.Entry(
-        root, textvariable=port_var, width=8, font=("Consolas", 8, "bold"),
-        bg="#0b0d10", fg="#38bdf8", insertbackground="white", relief="flat", bd=1
-    )
-    cv.create_window(64, 370, window=port_entry, anchor="w", width=62, height=18)
-
-    def toggle_link():
-        if state.esp32.is_connected:
-            state.esp32.auto_wokwi = False
-            state.esp32.disconnect()
-        else:
-            state.esp32.auto_wokwi = True
-            state.esp32.connect(port_var.get())
-
-    # Botões na barra inferior: [LINK] e [BALL RST]
-    link_rect = cv.create_rectangle(134, 360, 184, 380, fill="#1e293b", outline="#475569")
-    link_txt = cv.create_text(159, 370, text="LINK", font=("Segoe UI", 7, "bold"), fill="#f8fafc")
-    canvas_btns.append((link_rect, link_txt, 134, 360, 184, 380, toggle_link))
-
-    rst_rect = cv.create_rectangle(190, 360, 248, 380, fill="#1e293b", outline="#475569")
-    rst_txt = cv.create_text(219, 370, text="BALL RST", font=("Segoe UI", 7, "bold"), fill="#f8fafc")
-    canvas_btns.append((rst_rect, rst_txt, 190, 360, 248, 380, lambda: reset_ball(state.model, state.data)))
-
     hw_status_id = cv.create_text(
-        262, 370, text="ESP32 + PCA9685 // STANDBY", anchor="w", font=("Consolas", 8, "bold"), fill="#4ade80"
+        26, 541, text="RFID SETUP: SETUP #W22 · Usinagem Carcaça Aletada",
+        anchor="w", font=("Consolas", 8, "bold"), fill="#4ade80"
     )
     mode_badge_id = cv.create_text(
-        W - 26, 370, text="MANUAL · 50Hz", anchor="e", font=("Consolas", 8, "bold"), fill="#94a3b8"
+        W - 26, 541, text="CICLO #1 · ETAPA 1/7", anchor="e", font=("Consolas", 8, "bold"), fill="#38bdf8"
     )
 
-    # Painel do osciloscópio inferior (estilo Rivatuner Monitor)
-    GX0, GY0, GX1, GY1 = 14, 394, W - 14, H - 10
+    GX0, GY0, GX1, GY1 = 14, 562, W - 14, H - 10
     GW, GH = GX1 - GX0, GY1 - GY0
     cv.create_rectangle(GX0, GY0, GX1, GY1, fill="#080a0d", outline="#2d333f", width=1)
     for gy in range(GY0 + 20, GY1, 20):
@@ -741,15 +1056,14 @@ def create_tk_panel(state: SimuladorState):
         cv.create_line(gx, GY0 + 1, gx, GY1 - 1, fill="#12161f")
 
     cv.create_text(GX0 + 8, GY0 + 10, text="Min: 544 us   Max: 2400 us", anchor="w", font=("Consolas", 7), fill="#64748b")
-    cv.create_text(GX1 - 8, GY0 + 10, text="PWM PULSE TELEMETRY (J1..J4)", anchor="e", font=("Consolas", 7, "bold"), fill="#94a3b8")
+    cv.create_text(GX1 - 8, GY0 + 10, text="TELEMETRIA DE PULSO DAS JUNTAS (J1..J4)", anchor="e", font=("Consolas", 7, "bold"), fill="#94a3b8")
 
     trace_colors = ["#ef4444", "#38bdf8", "#a855f7", "#10b981"]
     trace_lines = [cv.create_line(GX0, (GY0 + GY1) // 2, GX1, (GY0 + GY1) // 2, fill=c, width=1.5) for c in trace_colors]
 
-    # ==================== EVENTOS DE MOUSE NO CANVAS ====================
     def on_canvas_down(event):
         x, y = event.x, event.y
-        for idx, (_, _, sy, _, _, _, _) in enumerate(slider_defs_meta := slider_items):
+        for idx, (_, _, sy, _, _, _, _) in enumerate(slider_items):
             if SX0 - 10 <= x <= SX1 + 10 and sy - 10 <= y <= sy + 18:
                 active_slider["idx"] = idx
                 set_slider_from_x(idx, x)
@@ -770,7 +1084,6 @@ def create_tk_panel(state: SimuladorState):
     cv.bind("<B1-Motion>", on_canvas_drag)
     cv.bind("<ButtonRelease-1>", on_canvas_up)
 
-    # ==================== ATUALIZAÇÃO EM TEMPO REAL (SYNC_GUI) ====================
     def sync_gui():
         if not state.running:
             return
@@ -784,7 +1097,6 @@ def create_tk_panel(state: SimuladorState):
             ticks.append(tk_val)
             pulse_history[i].append(pus)
 
-        # Atualiza ponteiros e leituras dos 2 medidores radiais
         update_dial_pointer(ptr_j1, LCX, LCY, DR, degs[0])
         update_dial_pointer(ptr_j2, LCX, LCY, DR, degs[1])
         update_dial_pointer(ptr_j3, RCX, RCY, DR, degs[2])
@@ -800,7 +1112,6 @@ def create_tk_panel(state: SimuladorState):
         cv.itemconfig(r_bot_deg, text=f"{degs[3]:+5.1f}°")
         cv.itemconfig(r_bot_us, text=f"{pulses[3]:4.0f}us")
 
-        # Atualiza os 5 sliders na coluna central
         vals_now = [degs[0], degs[1], degs[2], degs[3], state.max_deg_per_sec]
         for idx, (lo, hi, sy, val_id, fill_id, knob_id, _) in enumerate(slider_items):
             v = vals_now[idx]
@@ -813,24 +1124,77 @@ def create_tk_panel(state: SimuladorState):
             else:
                 cv.itemconfig(val_id, text=f"{v:3.0f} °/s")
 
-        # Atualiza destaque do botão AUTO LOOP e textos de status
+        lc = state.loop_ctrl
+        cur_st = lc.current_stage if state.auto_loop else 0
+        for st_num, rect_id, title_id, sub_id, st_col, *_ in stage_boxes:
+            if st_num == cur_st:
+                hilite = st_col
+                status_tag = "● ATIVA"
+                if st_num == 6 and lc.waiting_verdict:
+                    hilite = "#d97706"
+                    status_tag = "⏸ ESCOLHA!"
+                elif st_num == 7:
+                    hilite = "#10b981" if lc.verdict_approved else "#ef4444"
+                cv.itemconfig(rect_id, fill=hilite, outline="#f8fafc", width=2)
+                cv.itemconfig(title_id, fill="#ffffff")
+                cv.itemconfig(sub_id, fill="#f1f5f9", text=status_tag)
+            else:
+                cv.itemconfig(rect_id, fill="#181d26", outline="#334155", width=1.5)
+                cv.itemconfig(title_id, fill="#94a3b8")
+                cv.itemconfig(sub_id, fill="#64748b", text=f"Etapa {st_num}/7")
+
+        cv.itemconfig(
+            active_info_id,
+            text=f"MODELO ATIVO: {lc.active_model} ({lc.active_conveyor_name})  |  EM EXECUÇÃO: {lc.active_equipment}"
+        )
+        dest_col = "#facc15"
+        if lc.verdict_approved is True:
+            dest_col = "#4ade80"
+        elif lc.verdict_approved is False:
+            dest_col = "#f87171"
+        cv.itemconfig(dest_info_id, text=f"DESTINO: {lc.indicated_destination}", fill=dest_col)
+
+        cv.itemconfig(live_step_desc_id, text=lc.status_text)
+        cv.itemconfig(auto_mod_txt, text=f"MODO: {lc.selected_model_mode}")
+
+        # Destaque visual nos botões de Aprovar/Reprovar quando a etapa 6 pausa aguardando decisão
+        if lc.waiting_verdict:
+            cv.itemconfig(approve_rect, fill="#059669", outline="#6ee7b7", width=2.5)
+            cv.itemconfig(reject_rect,  fill="#dc2626", outline="#fca5a5", width=2.5)
+        else:
+            cv.itemconfig(approve_rect, fill="#064e3b", outline="#10b981", width=1.5)
+            cv.itemconfig(reject_rect,  fill="#450a0a", outline="#ef4444", width=1.5)
+
+        s_w22 = lc.stats["W22"]
+        s_w12 = lc.stats["W12"]
+        cv.itemconfig(
+            counters_w22_id,
+            text=f"W22 (Carcaça · Est. Esquerda) -> Palete: {s_w22['palete']}  |  Refugo: {s_w22['refugo']}"
+        )
+        cv.itemconfig(
+            counters_w12_id,
+            text=f"W12 (Flange · Est. Direita) -> Palete: {s_w12['palete']}  |  Refugo: {s_w12['refugo']}"
+        )
+
         loop_rect, loop_txt = canvas_btns[1][0], canvas_btns[1][1]
         if state.auto_loop:
-            cv.itemconfig(loop_rect, fill="#991b1b", outline="#f87171")
-            cv.itemconfig(loop_txt, text="STOP LOOP")
-            cv.itemconfig(mode_badge_id, text=f"AUTO LOOP #{state.loop_ctrl.cycle_count}", fill="#f87171")
+            cv.itemconfig(loop_rect, fill="#0284c7", outline="#38bdf8")
+            cv.itemconfig(loop_txt, text="PAUSAR")
+            badge_txt = f"CICLO #{lc.cycle_count} · {lc.active_model} · ETAPA {cur_st}/7"
+            if lc.waiting_verdict:
+                badge_txt = f"AGUARDANDO VEREDITO ({lc.active_model})"
+            cv.itemconfig(mode_badge_id, text=badge_txt, fill="#facc15" if lc.waiting_verdict else "#38bdf8")
         else:
             cv.itemconfig(loop_rect, fill="#1f242f", outline="#475569")
-            cv.itemconfig(loop_txt, text="AUTO LOOP")
-            cv.itemconfig(mode_badge_id, text="MANUAL · SAFE", fill="#38bdf8")
+            cv.itemconfig(loop_txt, text="INICIAR")
+            cv.itemconfig(mode_badge_id, text="PAUSADO / MANUAL", fill="#94a3b8")
 
         cv.itemconfig(
             hw_status_id,
-            text=f"ESP32: {state.esp32.status_msg.upper()}",
-            fill="#4ade80" if state.esp32.is_connected else "#f59e0b",
+            text=f"LEITOR RFID ÚNICO -> {lc.active_setup_name}",
+            fill="#38bdf8" if lc.active_model == "W22" else "#fbbf24",
         )
 
-        # Atualiza traços do osciloscópio inferior
         for i in range(4):
             pts = []
             hist = pulse_history[i]
@@ -853,10 +1217,10 @@ def create_tk_panel(state: SimuladorState):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Simulador e Gêmeo Digital do Braço Robótico 4-DOF (MG90 + PCA9685)")
-    parser.add_argument("--desafio", action="store_true", help="Inicia diretamente no modo Loop de pegar e soltar a bolinha")
-    parser.add_argument("--port", type=str, default="", help="Porta Serial do ESP32 (ex: COM3)")
-    parser.add_argument("--no-gui", action="store_true", help="Executa sem o painel lateral Tkinter (apenas MuJoCo Viewer)")
+    parser = argparse.ArgumentParser(description="Simulador Didático da Célula CNC Automática (W12 & W22)")
+    parser.add_argument("--desafio", action="store_true", help="Inicia o ciclo didático da célula CNC automaticamente")
+    parser.add_argument("--port", type=str, default="", help="Parâmetro mantido por compatibilidade (simulação visual local)")
+    parser.add_argument("--no-gui", action="store_true", help="Executa sem o painel lateral Tkinter")
     parser.add_argument("--duration", type=float, default=0.0, help="Tempo máximo em segundos (0 = ilimitado)")
     parser.add_argument("xml", nargs="?", default=XML_DEFAULT, help="Caminho para o modelo MJCF (padrão: models/arm.xml)")
     args = parser.parse_args()
@@ -873,16 +1237,26 @@ def main():
     def key_callback(keycode: int):
         if keycode in (ord("L"), ord("l")):
             state.set_mode(not state.auto_loop)
-            print(f"[Simulador] Modo Desafio Loop: {'ATIVADO' if state.auto_loop else 'MANUAL'}")
+            print(f"[Célula CNC] Ciclo Automático: {'EM EXECUÇÃO' if state.auto_loop else 'PAUSADO'}")
+        elif keycode in (ord("A"), ord("a")):
+            state.approve_inspected_piece()
+            print(f"[Visão Computacional] Peça {state.loop_ctrl.active_model} APROVADA -> Destino: Palete!")
+        elif keycode in (ord("X"), ord("x")):
+            state.reject_inspected_piece()
+            print(f"[Visão Computacional] Peça {state.loop_ctrl.active_model} REPROVADA -> Destino: Lixeira/Refugo!")
+        elif keycode in (ord("N"), ord("n")):
+            state.next_flow_stage()
+            print(f"[Célula CNC] Etapa atual: {state.loop_ctrl.current_stage}/7")
+        elif keycode in (ord("M"), ord("m"), ord("V"), ord("v")):
+            state.loop_ctrl.cycle_model_selector()
+            print(f"[Leitor RFID] Seletor de modelo: {state.loop_ctrl.selected_model_mode}")
         elif keycode in (ord("R"), ord("r")):
-            reset_ball(model, data)
-            print("[Simulador] Bolinha reposicionada na zona central.")
+            state.loop_ctrl.jump_to_stage(1)
+            print("[Célula CNC] Ciclo reiniciado na Etapa 1 (Leitor RFID).")
         elif keycode in (ord("G"), ord("g")):
             state.move_to_ball_ik()
-            print("[Simulador] Braco posicionado sobre a bolinha (Cinematica Inversa).")
-        elif keycode in (ord("0"), ord("Z"), ord("z"), ord("N"), ord("n")):
+        elif keycode in (ord("0"), ord("Z"), ord("z")):
             state.reset_zero_mockup()
-            print("[Simulador] Pose Zero de Calibracao (0.0 deg = 1500 us / tick 307 = view_mockup.py).")
         elif keycode == ord("1"):
             state.set_mode(False)
             state.manual_target_deg[0] -= STEP_KEY_DEG
@@ -921,23 +1295,30 @@ def main():
     except Exception:
         pass
 
-    print("=" * 72)
-    print("GEMEO DIGITAL BRACO ROBOTICO 4-DOF (ESP32 + PCA9685 + Servos MG90)")
-    print("=" * 72)
-    print("Pose Zero (0.0 graus = 1500 us = tick 307 @ 50Hz): Identica ao view_mockup.py")
-    print("Atalhos na janela 3D:")
-    print("  [Z / 0] Calibrar todas as juntas em 0.0 graus (Pose view_mockup.py)")
-    print("  [L]     Alternar Modo Desafio (Loop Pegar/Soltar Bolinha) <-> Modo Manual")
-    print("  [R]     Reposicionar a bolinha no centro")
-    print("  [G]     Ir ate a bolinha automaticamente (Cinematica Inversa)")
-    print("  [1/2]   J1 Base | [3/4] J2 Ombro | [5/6] J3 Cotovelo | [7/8] J4 Garra")
-    print("=" * 72, flush=True)
+    print("=" * 78)
+    print("CÉLULA CNC DIDÁTICA — SIMULAÇÃO 3D DE PROCESSO (MODELOS W22 & W12)")
+    print("=" * 78)
+    print("Configuração da Célula:")
+    print("  - Esteira da Esquerda : Exclusiva para o modelo W22 (Carcaça de motor)")
+    print("  - Esteira da Direita  : Exclusiva para o modelo W12 (Peça flangeada distinta)")
+    print("  - Único Leitor RFID   : Identifica W12/W22 e carrega o setup correspondente")
+    print("  - Inspeção Visual     : Pausa obrigatória para escolha [Aprovar] ou [Reprovar]")
+    print("  - Triagem Final       : Aprovada -> Palete | Reprovada -> Lixeira de Refugo")
+    print("-" * 78)
+    print("Comandos no Painel ou Teclado (Janela 3D):")
+    print("  [A]   ✓ APROVAR peça inspecionada (leva para o Palete)")
+    print("  [X]   ✗ REPROVAR peça inspecionada (leva para a Lixeira/Refugo)")
+    print("  [L]   Iniciar / Pausar o ciclo")
+    print("  [N]   Avançar etapa (respeita a pausa obrigatória de veredito na Etapa 6)")
+    print("  [M]   Alternar modelo de entrada (AUTO / W22 Esteira Esq. / W12 Esteira Dir.)")
+    print("  [R]   Reiniciar ciclo na Etapa 1")
+    print("=" * 78, flush=True)
 
     with mujoco.viewer.launch_passive(model, data, key_callback=key_callback) as viewer:
-        viewer.cam.lookat[:] = [0.025, 0.095, 0.075]
-        viewer.cam.distance = 0.29
-        viewer.cam.azimuth = 135
-        viewer.cam.elevation = -24
+        viewer.cam.lookat[:] = [0.025, 0.055, 0.065]
+        viewer.cam.distance = 0.68
+        viewer.cam.azimuth = 90
+        viewer.cam.elevation = -38
         viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_INERTIA] = 0
         viewer.opt.geomgroup[4] = 0
         viewer.opt.sitegroup[4] = 0
@@ -948,7 +1329,7 @@ def main():
             try:
                 tk_root, sync_gui = create_tk_panel(state)
             except Exception as e:
-                print(f"[Aviso] Painel Tkinter indisponivel ({e}); usando apenas a janela 3D do MuJoCo.")
+                print(f"[Aviso] Painel Tkinter indisponível ({e}); usando apenas a janela 3D do MuJoCo.")
 
         t_start = time.time()
         last_wall = t_start

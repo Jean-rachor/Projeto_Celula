@@ -30,10 +30,10 @@ print("Juntas ativas:", [mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, i) 
 print("Feche a janela do viewer para encerrar.")
 
 with mujoco.viewer.launch_passive(model, data) as viewer:
-    viewer.cam.lookat[:] = [0.025, 0.065, 0.085]
-    viewer.cam.distance = 0.28
-    viewer.cam.azimuth = 135
-    viewer.cam.elevation = -22
+    viewer.cam.lookat[:] = [0.025, 0.055, 0.065]
+    viewer.cam.distance = 0.68
+    viewer.cam.azimuth = 90
+    viewer.cam.elevation = -38
 
     t0 = time.time()
     while viewer.is_running():
